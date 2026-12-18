@@ -23,6 +23,89 @@ export type AirframeClass =
   | 'heavy_pod_uav'
   | 'stealth_jet';
 
+export type FlightFamily =
+  | 'fixed_wing_prop'
+  | 'multirotor'
+  | 'jet_fixed_wing'
+  | 'loitering_uav';
+
+export type MissionModeId =
+  | 'combined_ops'
+  | 'free_flight'
+  | 'precision_landing'
+  | 'recon_survey'
+  | 'time_trial';
+
+export interface ComponentConditionState {
+  body: number; // 0..100
+  wingsRotor: number; // 0..100
+  propulsion: number; // 0..100
+  controls: number; // 0..100
+  sensors: number; // 0..100
+  landingGear: number; // 0..100
+}
+
+export type WeaponGameplayEventType =
+  | 'spin_up_started'
+  | 'spin_down_started'
+  | 'round_fired'
+  | 'burst_completed'
+  | 'slot_switched'
+  | 'fire_mode_changed'
+  | 'ordnance_detonated'
+  | 'component_damaged';
+
+export interface WeaponGameplayEvent {
+  type: WeaponGameplayEventType;
+  tSec: number;
+  slotIndex: number;
+  weaponId: WeaponSlotId;
+  fireMode?: GunFireMode;
+  targetId?: string | null;
+  damageDealt?: number;
+  detail?: string;
+}
+
+export interface ScenarioCheckpoint {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  radiusM: number;
+}
+
+export interface ScenarioDefinition {
+  id: string;
+  name: string;
+  description: string;
+  theaterId: TheaterId;
+  weatherId: WeatherId;
+  utcHours: number;
+  missionMode: MissionModeId;
+  spawnPos: { x: number; y: number; z: number };
+  spawnHeadingDeg: number;
+  checkpoints: ScenarioCheckpoint[];
+  windOverrideMs?: number;
+  turbulenceOverride?: number;
+}
+
+export interface ReplayKeyframe {
+  tSec: number;
+  x: number;
+  y: number;
+  z: number;
+  pitch: number;
+  yaw: number;
+  roll: number;
+  airspeedMs: number;
+  hp: number;
+  score: number;
+  missionPhase: string;
+  gearDeployed: boolean;
+  cameraEoirMode: boolean;
+}
+
 export type GunSubcategory =
   | 'cat_a_light_rifle'
   | 'cat_b_heavy_multirotor'
@@ -120,6 +203,7 @@ export interface AirframeSpec {
   role: string;
   origin: string;
   airframeClass: AirframeClass;
+  flightFamily: FlightFamily;
   maxPylonPayloadKg: number;
   dryMassKg: number;
   maxFuelKg: number;
@@ -268,11 +352,13 @@ export interface SandboxConfig {
   unlockAllInSandbox: boolean;
 }
 
+export type WeaponSlotId = WeaponId | null;
+
 export interface LoadoutConfig {
   airframeId: AirframeId;
   propulsionId: PropulsionId;
   sensorId: SensorId;
-  slots: [WeaponId, WeaponId, WeaponId, WeaponId];
+  slots: [WeaponSlotId, WeaponSlotId, WeaponSlotId, WeaponSlotId];
   slotFireModes?: [GunFireMode, GunFireMode, GunFireMode, GunFireMode];
 }
 
@@ -322,6 +408,9 @@ export interface DroneFlightState {
   fuelKg: number;
   maxFuelKg: number;
   solarChargeRateW: number;
+  gearDeployed?: boolean;
+  onGround?: boolean;
+  conditions?: ComponentConditionState;
 }
 
 export interface ActiveOrdnanceState {
@@ -540,4 +629,14 @@ export interface HudSnapshot {
   requiredReconMarks: number;
   reconScanProgress: number;
   reconScanTargetName: string | null;
+  flightFamily?: FlightFamily;
+  missionMode?: MissionModeId;
+  conditions?: ComponentConditionState;
+  gearDeployed?: boolean;
+  onGround?: boolean;
+  glideSlopeErrorDeg?: number | null;
+  runwayDistM?: number | null;
+  checkpointsCleared?: number;
+  totalCheckpoints?: number;
+  scenarioTitle?: string | null;
 }

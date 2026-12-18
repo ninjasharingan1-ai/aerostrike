@@ -240,7 +240,7 @@ export function buildTheaterTerrain(
 
         mat.map = sandDiff;
         mat.normalMap = sandNor;
-        mat.normalScale.set(1.15, 1.15);
+        mat.normalScale.set(1.75, 1.75);
         mat.roughnessMap = sandRough;
         mat.bumpMap = null;
         mat.roughness = 0.92;
@@ -276,10 +276,12 @@ export function buildTheaterTerrain(
                float slopeMix = smoothstep(0.08, 0.34, 1.0 - max(0.0, vWorldNorm.y));
                float elevMix = smoothstep(45.0, 180.0, vWorldPos.y) * 0.65;
                float rockWeight = clamp(max(slopeMix, elevMix), 0.0, 0.88);
-               diffuseColor.rgb = mix(diffuseColor.rgb, rockTexel.rgb * 1.15, rockWeight);`,
+               vec3 surfaceRgb = mix(diffuseColor.rgb, rockTexel.rgb * 1.15, rockWeight);
+               float ridgeShade = mix(0.84, 1.08, clamp(vWorldNorm.y, 0.0, 1.0));
+               diffuseColor.rgb = surfaceRgb * ridgeShade;`,
             );
         };
-        mat.customProgramCacheKey = () => 'aerostrike-sector04-splat-v2';
+        mat.customProgramCacheKey = () => 'aerostrike-sector04-splat-v3';
         mat.needsUpdate = true;
 
         // Clean local procedural detail/bump once Poly Haven maps are active
@@ -308,20 +310,231 @@ export function buildTheaterTerrain(
     apronPad.receiveShadow = true;
     runwayGroup.add(apronPad);
 
-    const markMat = new THREE.MeshBasicMaterial({ color: 0xf1f5f9 });
+    const taxiwaySlab = new THREE.Mesh(new THREE.BoxGeometry(14, 0.45, 360), asphaltMat);
+    taxiwaySlab.position.set(-76, apronBaseY + 0.22, -200);
+    taxiwaySlab.receiveShadow = true;
+    runwayGroup.add(taxiwaySlab);
+
+    for (const cz of [-340, -200, -60]) {
+      const connector = new THREE.Mesh(new THREE.BoxGeometry(62, 0.45, 16), asphaltMat);
+      connector.position.set(-42, apronBaseY + 0.22, cz);
+      connector.receiveShadow = true;
+      runwayGroup.add(connector);
+    }
+
+    const markMat = new THREE.MeshBasicMaterial({
+      color: 0xf1f5f9,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const taxiLineMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
     for (let z = -340; z <= -60; z += 24) {
       const dash = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 10), markMat);
-      dash.position.set(0, apronBaseY + 0.64, z);
+      dash.position.set(0, apronBaseY + 0.65, z);
       runwayGroup.add(dash);
     }
+    const taxiStripe = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.06, 344), taxiLineMat);
+    taxiStripe.position.set(-76, apronBaseY + 0.49, -200);
+    runwayGroup.add(taxiStripe);
+
     for (let t = -3; t <= 3; t++) {
       if (t === 0) continue;
       for (const tz of [-366, -34]) {
         const piano = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.08, 12), markMat);
-        piano.position.set(t * 4.2, apronBaseY + 0.64, tz);
+        piano.position.set(t * 4.2, apronBaseY + 0.65, tz);
         runwayGroup.add(piano);
       }
     }
+
+    // Glowing runway edge, threshold & taxiway edge lights (bloom cleanly at golden hour)
+    const rwyEdgeGeo = new THREE.SphereGeometry(0.32, 6, 6);
+    const rwyEdgeMat = new THREE.MeshStandardMaterial({
+      color: 0xfef3c7,
+      emissive: 0xfbbf24,
+      emissiveIntensity: 2.2,
+      roughness: 0.2,
+    });
+    const rwyEdgeInst = new THREE.InstancedMesh(rwyEdgeGeo, rwyEdgeMat, 28);
+    const edgeDummy = new THREE.Object3D();
+    let edgeIdx = 0;
+    for (let z = -360; z <= -36; z += 27) {
+      for (const sideX of [-17.4, 17.4]) {
+        if (edgeIdx >= 28) break;
+        edgeDummy.position.set(sideX, apronBaseY + 0.68, z);
+        edgeDummy.updateMatrix();
+        rwyEdgeInst.setMatrixAt(edgeIdx++, edgeDummy.matrix);
+      }
+    }
+    rwyEdgeInst.count = edgeIdx;
+    rwyEdgeInst.instanceMatrix.needsUpdate = true;
+    runwayGroup.add(rwyEdgeInst);
+
+    const papiMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      emissive: 0x0ea5e9,
+      emissiveIntensity: 2.1,
+      roughness: 0.2,
+    });
+    for (let p = 0; p < 4; p++) {
+      const papiLight = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.55, 0.65), papiMat);
+      papiLight.position.set(-22 - p * 2.2, apronBaseY + 0.65, -34);
+      runwayGroup.add(papiLight);
+    }
+
+    // Hardened airfield shelters, ops tower, windsock mast & perimeter posts with Python Concrete PBR
+    const concreteMat = new THREE.MeshStandardMaterial({ color: 0x8b867d, roughness: 0.88, metalness: 0.08 });
+    const hangarRoofMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.55, metalness: 0.42 });
+    Promise.all([
+      sharedAssetPipeline.loadTexture(STAGE_A_PATHS.textures.concreteHangarDiff, { srgb: true, repeatX: 2, repeatY: 2 }),
+      sharedAssetPipeline.loadTexture(STAGE_A_PATHS.textures.concreteHangarNor, { srgb: false, repeatX: 2, repeatY: 2 }),
+    ])
+      .then(([cDiff, cNor]) => {
+        if (disposeToken.disposed) return;
+        concreteMat.map = cDiff;
+        concreteMat.normalMap = cNor;
+        concreteMat.normalScale.set(1.25, 1.25);
+        concreteMat.color.setHex(0xbab3a6);
+        concreteMat.needsUpdate = true;
+      })
+      .catch(() => {});
+
+    for (const hz of [-242, -158]) {
+      const hangar = new THREE.Mesh(new THREE.BoxGeometry(26, 9, 32), concreteMat);
+      hangar.position.set(-108, apronBaseY + 4.5, hz);
+      hangar.castShadow = !isSoftwareGl;
+      hangar.receiveShadow = true;
+      runwayGroup.add(hangar);
+      const roof = new THREE.Mesh(new THREE.CylinderGeometry(13, 13, 32, 14, 1, false, 0, Math.PI), hangarRoofMat);
+      roof.rotation.z = Math.PI / 2;
+      roof.rotation.y = Math.PI / 2;
+      roof.position.set(-108, apronBaseY + 9, hz);
+      runwayGroup.add(roof);
+      const doorBay = new THREE.Mesh(
+        new THREE.BoxGeometry(0.6, 7.2, 20),
+        new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.45, metalness: 0.6 }),
+      );
+      doorBay.position.set(-94.9, apronBaseY + 3.6, hz);
+      runwayGroup.add(doorBay);
+    }
+
+    const towerShaft = new THREE.Mesh(new THREE.BoxGeometry(6.5, 21, 6.5), concreteMat);
+    towerShaft.position.set(-96, apronBaseY + 10.5, -104);
+    runwayGroup.add(towerShaft);
+    const towerCab = new THREE.Mesh(
+      new THREE.CylinderGeometry(5.6, 4.4, 4.2, 8),
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.18, metalness: 0.72 }),
+    );
+    towerCab.position.set(-96, apronBaseY + 23, -104);
+    runwayGroup.add(towerCab);
+    const towerBeacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.65, 8, 8),
+      new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xef4444, emissiveIntensity: 2.6 }),
+    );
+    towerBeacon.position.set(-96, apronBaseY + 26.2, -104);
+    runwayGroup.add(towerBeacon);
+
+    const pole = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.22, 9, 6),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.5, metalness: 0.5 }),
+    );
+    pole.position.set(25, apronBaseY + 4.5, -48);
+    runwayGroup.add(pole);
+    const windsock = new THREE.Mesh(
+      new THREE.ConeGeometry(0.95, 4.2, 8, 1, true),
+      new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.8, side: THREE.DoubleSide }),
+    );
+    windsock.rotation.z = -Math.PI / 2;
+    windsock.position.set(27.2, apronBaseY + 8.6, -48);
+    windsock.name = 'airfieldWindsock';
+    runwayGroup.add(windsock);
+
+    // Desert dirt supply road connecting Mesa Apron toward tactical sectors
+    const roadMat = new THREE.MeshStandardMaterial({
+      color: 0x877057,
+      roughness: 0.96,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const roadSegments: Array<[number, number, number, number]> = [
+      [180, -340, 200, -1420],
+      [200, -1420, 1140, -1930],
+      [-92, -340, -820, -1620],
+    ];
+    for (const [x1, z1, x2, z2] of roadSegments) {
+      const len = Math.hypot(x2 - x1, z2 - z1);
+      const midX = (x1 + x2) * 0.5;
+      const midZ = (z1 + z2) * 0.5;
+      const roadY = groundHeightAt(theaterId, midX, midZ);
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(8.5, 0.14, len), roadMat);
+      strip.position.set(midX, roadY + 0.06, midZ);
+      strip.rotation.y = Math.atan2(x2 - x1, z2 - z1);
+      strip.receiveShadow = true;
+      runwayGroup.add(strip);
+    }
+
+    // Living 10-part airfield fuel tanker & maintenance truck along taxiway apron
+    const serviceTruck = new THREE.Group();
+    serviceTruck.name = 'airfieldServiceTruck';
+    const truckShadow = new THREE.Mesh(
+      new THREE.CircleGeometry(4.4, 14),
+      new THREE.MeshBasicMaterial({ color: 0x090b0f, transparent: true, opacity: 0.36, depthWrite: false }),
+    );
+    truckShadow.rotation.x = -Math.PI / 2;
+    truckShadow.position.y = 0.03;
+    const truckChassis = new THREE.Mesh(
+      new THREE.BoxGeometry(2.7, 0.55, 8.8),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.7, metalness: 0.5 }),
+    );
+    truckChassis.position.y = 0.72;
+    const truckTank = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.18, 1.18, 5.4, 12),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.36, metalness: 0.45 }),
+    );
+    truckTank.rotation.x = Math.PI / 2;
+    truckTank.position.set(0, 1.85, -0.9);
+    const truckTankStripe = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.2, 1.2, 1.2, 12),
+      new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.45, metalness: 0.2 }),
+    );
+    truckTankStripe.rotation.x = Math.PI / 2;
+    truckTankStripe.position.set(0, 1.85, -0.9);
+    const truckCab = new THREE.Mesh(
+      new THREE.BoxGeometry(2.7, 1.65, 2.2),
+      new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.48, metalness: 0.25 }),
+    );
+    truckCab.position.set(0, 1.55, 3.1);
+    const truckWindshield = new THREE.Mesh(
+      new THREE.BoxGeometry(2.4, 0.65, 0.2),
+      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.12, metalness: 0.8 }),
+    );
+    truckWindshield.position.set(0, 1.82, 4.18);
+    const truckBeacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.24, 8, 8),
+      new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xf59e0b, emissiveIntensity: 2.5 }),
+    );
+    truckBeacon.position.set(0, 2.55, 3.0);
+    const truckTireMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.9, metalness: 0.08 });
+    const truckTireGeo = new THREE.CylinderGeometry(0.55, 0.55, 0.42, 10);
+    truckTireGeo.rotateZ(Math.PI / 2);
+    for (const sx of [-1.42, 1.42]) {
+      for (const sz of [-2.8, -0.7, 3.0]) {
+        const w = new THREE.Mesh(truckTireGeo, truckTireMat);
+        w.position.set(sx, 0.55, sz);
+        serviceTruck.add(w);
+      }
+    }
+    serviceTruck.add(truckShadow, truckChassis, truckTank, truckTankStripe, truckCab, truckWindshield, truckBeacon);
+    serviceTruck.position.set(-64, apronBaseY + 0.45, -200);
+    runwayGroup.add(serviceTruck);
+
     propGroup.add(runwayGroup);
 
     Promise.all([
@@ -433,7 +646,37 @@ export function buildTheaterTerrain(
   const isArid = theaterId === 'edwards' || theaterId === 'hormuz';
   const dummy = new THREE.Object3D();
 
-  if (theaterId !== 'edwards') {
+  if (theaterId === 'edwards') {
+    const scrubCount = 96;
+    const scrubGeo = new THREE.DodecahedronGeometry(3.4, 0);
+    scrubGeo.translate(0, 1.2, 0);
+    const scrubMat = new THREE.MeshStandardMaterial({
+      color: 0x6f7349,
+      roughness: 0.94,
+      metalness: 0.02,
+    });
+    const scrubInst = new THREE.InstancedMesh(scrubGeo, scrubMat, scrubCount);
+    scrubInst.frustumCulled = false;
+
+    let scrubPlaced = 0;
+    for (let i = 0; i < 240 && scrubPlaced < scrubCount; i++) {
+      const px = Math.sin(i * 19.31 + 2.1) * theater.worldRadiusM * 0.62;
+      const pz = Math.cos(i * 61.17 + 0.4) * theater.worldRadiusM * 0.62;
+      if (Math.abs(px + 42) < 140 && pz > -450 && pz < 40) continue; // keep Mesa airfield clear
+      const nearLandmark = theater.landmarks.some((l) => Math.hypot(l.x - px, l.z - pz) < 95);
+      if (nearLandmark) continue;
+      const py = groundHeightAt(theaterId, px, pz);
+      dummy.position.set(px, py, pz);
+      dummy.rotation.set(0, (i * 2.1) % (Math.PI * 2), 0);
+      const sc = 0.65 + ((i * 29) % 100) / 110;
+      dummy.scale.set(sc, sc * 0.55, sc);
+      dummy.updateMatrix();
+      scrubInst.setMatrixAt(scrubPlaced++, dummy.matrix);
+    }
+    scrubInst.count = scrubPlaced;
+    scrubInst.instanceMatrix.needsUpdate = true;
+    propGroup.add(scrubInst);
+  } else {
     const coverCount = 120;
     const coverGeo = isArid
       ? new THREE.DodecahedronGeometry(6.5, 0)
@@ -503,66 +746,96 @@ export function buildTheaterTerrain(
   craterInst.instanceMatrix.needsUpdate = true;
   propGroup.add(craterInst);
 
-  // Backlit 3-layer volumetric desert cloud deck clusters with warm sunset top/mid/under tinting
+  // Volumetric billboarded cumulus cloud clusters + multi-tier backlit deck
   const cloudGroup = new THREE.Group();
   const cloudTex = createCloudTexture();
   const isSector04 = theaterId === 'edwards';
-  const cloudLowerMat = new THREE.MeshBasicMaterial({
+  const cloudUnderMat = new THREE.SpriteMaterial({
     map: cloudTex,
-    color: isSector04 ? 0xd9a87e : 0xdbe4ef,
+    color: isSector04 ? 0xc9d3df : 0xb2c0d2,
     transparent: true,
-    opacity: isSector04 ? 0.38 : 0.44,
+    opacity: isSector04 ? 0.5 : 0.48,
     depthWrite: false,
-    side: THREE.DoubleSide,
   });
-  const cloudMidMat = new THREE.MeshBasicMaterial({
+  const cloudMidMat = new THREE.SpriteMaterial({
     map: cloudTex,
-    color: isSector04 ? 0xfcd9a8 : 0xf1f5f9,
+    color: isSector04 ? 0xfff6ea : 0xeff4f9,
     transparent: true,
-    opacity: isSector04 ? 0.54 : 0.58,
+    opacity: isSector04 ? 0.72 : 0.68,
     depthWrite: false,
-    side: THREE.DoubleSide,
   });
-  const cloudTopMat = new THREE.MeshBasicMaterial({
+  const cloudTopMat = new THREE.SpriteMaterial({
     map: cloudTex,
-    color: isSector04 ? 0xfde8c8 : 0xffffff,
+    color: 0xffffff,
     transparent: true,
-    opacity: isSector04 ? 0.46 : 0.5,
+    opacity: isSector04 ? 0.78 : 0.74,
     depthWrite: false,
-    side: THREE.DoubleSide,
   });
-  const cloudPlaneGeo = new THREE.PlaneGeometry(880, 880);
-  cloudPlaneGeo.rotateX(-Math.PI / 2);
 
-  const spread = theater.worldRadiusM * 1.55;
-  for (let i = 0; i < 42; i++) {
+  sharedAssetPipeline
+    .loadTexture(STAGE_A_PATHS.textures.cloudPuffy, { srgb: true, repeatX: 1, repeatY: 1 })
+    .then((puffyTex) => {
+      if (disposeToken.disposed) return;
+      puffyTex.wrapS = THREE.ClampToEdgeWrapping;
+      puffyTex.wrapT = THREE.ClampToEdgeWrapping;
+      cloudUnderMat.map = puffyTex;
+      cloudMidMat.map = puffyTex;
+      cloudTopMat.map = puffyTex;
+      cloudUnderMat.needsUpdate = true;
+      cloudMidMat.needsUpdate = true;
+      cloudTopMat.needsUpdate = true;
+      cloudTex.dispose();
+    })
+    .catch(() => {});
+
+  const spread = theater.worldRadiusM * 1.45;
+  for (let i = 0; i < 36; i++) {
     const angle = i * 2.39996;
-    const rad = Math.sqrt((i + 0.5) / 42) * spread;
-    const baseY = 910 + (i % 5) * 165;
-    const scale = 0.82 + (i % 5) * 0.24;
+    const rad = Math.sqrt((i + 0.5) / 36) * spread;
+    const baseY = 780 + (i % 6) * 145;
+    const sc = 1.0 + (i % 4) * 0.28;
     const cx = Math.cos(angle) * rad;
     const cz = Math.sin(angle) * rad;
 
-    const lower = new THREE.Mesh(cloudPlaneGeo, cloudLowerMat);
-    lower.position.set(cx - 42, baseY - 42, cz + 36);
-    lower.scale.setScalar(scale * 0.95);
-    lower.rotation.y = angle + 0.4;
-    cloudGroup.add(lower);
+    const under = new THREE.Sprite(cloudUnderMat);
+    under.position.set(cx - 55 * sc, baseY - 38 * sc, cz + 40 * sc);
+    under.scale.set(660 * sc, 210 * sc, 1);
+    cloudGroup.add(under);
 
-    const mid = new THREE.Mesh(cloudPlaneGeo, cloudMidMat);
-    mid.position.set(cx, baseY, cz);
-    mid.scale.setScalar(scale);
-    mid.rotation.y = angle;
-    cloudGroup.add(mid);
+    const midL = new THREE.Sprite(cloudMidMat);
+    midL.position.set(cx - 125 * sc, baseY, cz - 25 * sc);
+    midL.scale.set(520 * sc, 250 * sc, 1);
+    cloudGroup.add(midL);
 
-    if (i % 2 === 0) {
-      const upper = new THREE.Mesh(cloudPlaneGeo, cloudTopMat);
-      upper.position.set(cx + 68, baseY + 62, cz - 46);
-      upper.scale.setScalar(scale * 0.74);
-      upper.rotation.y = angle + 0.9;
-      cloudGroup.add(upper);
-    }
+    const midR = new THREE.Sprite(cloudMidMat);
+    midR.position.set(cx + 120 * sc, baseY + 12 * sc, cz + 35 * sc);
+    midR.scale.set(500 * sc, 240 * sc, 1);
+    cloudGroup.add(midR);
+
+    const crown = new THREE.Sprite(cloudTopMat);
+    crown.position.set(cx + 15 * sc, baseY + 62 * sc, cz - 10 * sc);
+    crown.scale.set(560 * sc, 290 * sc, 1);
+    cloudGroup.add(crown);
   }
 
   return { terrainMesh, waterMesh, cloudGroup, propGroup, disposeToken };
+}
+
+/**
+ * Animates living non-combat airfield props (service vehicle shuttle + windsock flutter).
+ */
+export function stepTerrainProps(propGroup: THREE.Group | null, elapsedSec: number, windHeadingDeg: number): void {
+  if (!propGroup) return;
+  const truck = propGroup.getObjectByName('airfieldServiceTruck');
+  if (truck) {
+    const cycle = (elapsedSec * 0.045) % 2;
+    const pingPong = cycle <= 1 ? cycle : 2 - cycle;
+    truck.position.z = -320 + pingPong * 240;
+    truck.rotation.y = cycle <= 1 ? 0 : Math.PI;
+  }
+  const windsock = propGroup.getObjectByName('airfieldWindsock');
+  if (windsock) {
+    const rad = (windHeadingDeg * Math.PI) / 180;
+    windsock.rotation.y = rad + Math.sin(elapsedSec * 4.2) * 0.14;
+  }
 }

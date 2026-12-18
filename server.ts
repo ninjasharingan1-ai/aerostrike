@@ -4,7 +4,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { THEATERS } from './src/sim/geoTheaters.ts';
-import type { AirframeId, CyberPayloadId, TheaterId, WeaponId, WeatherId } from './src/sim/types.ts';
+import {
+  clampFinite,
+  createSocketRateLimiter,
+  isValidAirframeId,
+  isValidTheaterId,
+  sanitizeCallsign,
+  sanitizeCyberAttack,
+  sanitizeDamageAmount,
+  sanitizeEnvSync,
+  sanitizeOrdnanceFire,
+  sanitizePilotState,
+} from './src/sim/netValidation.ts';
+import type { AirframeId, TheaterId, WeatherId } from './src/sim/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,6 +75,7 @@ for (const id of Object.keys(THEATERS) as TheaterId[]) {
 
 const pilots = new Map<string, ServerPilot>();
 const clientSockets = new Map<WebSocket, string>();
+const socketRateLimiter = createSocketRateLimiter(90);
 
 function broadcastToRoom(theaterId: TheaterId, payload: unknown, excludeWs?: WebSocket) {
   const msg = JSON.stringify(payload);
@@ -106,25 +119,33 @@ async function startServer() {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 32 * 1024 });
 
   wss.on('connection', (ws) => {
     const assignedId = `pilot-${Math.random().toString(36).slice(2, 9)}`;
     clientSockets.set(ws, assignedId);
 
     ws.on('message', (raw) => {
+      if (!socketRateLimiter.allow(assignedId)) {
+        return;
+      }
       let data: Record<string, unknown>;
       try {
-        data = JSON.parse(String(raw)) as Record<string, unknown>;
+        const parsed = JSON.parse(String(raw));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        data = parsed as Record<string, unknown>;
       } catch {
         return;
       }
 
-      const type = String(data.type ?? '');
+      const type = typeof data.type === 'string' ? data.type : '';
 
       if (type === 'arena:join') {
-        const theaterId = (THEATERS[data.theaterId as TheaterId] ? data.theaterId : 'edwards') as TheaterId;
+        const theaterId: TheaterId = isValidTheaterId(data.theaterId) ? data.theaterId : 'edwards';
+        const airframeId: AirframeId = isValidAirframeId(data.airframeId) ? data.airframeId : 'mq9x';
         const room = getOrCreateRoom(theaterId);
+        const radius = THEATERS[theaterId].worldRadiusM;
+        const maxHp = clampFinite(data.maxHp, 30, 1200, 120);
         const existing = pilots.get(assignedId);
         if (existing && existing.theaterId !== theaterId) {
           broadcastToRoom(existing.theaterId, { type: 'pilot:left', id: assignedId }, ws);
@@ -137,20 +158,20 @@ async function startServer() {
 
         const pilot: ServerPilot = {
           id: assignedId,
-          callsign: String(data.callsign || 'VANGUARD-1').slice(0, 18),
+          callsign: sanitizeCallsign(data.callsign, 'VANGUARD-1'),
           theaterId,
-          airframeId: (data.airframeId as AirframeId) || 'mq9x',
-          x: Number(data.x ?? 0),
-          y: Number(data.y ?? 420),
-          z: Number(data.z ?? 500),
+          airframeId,
+          x: clampFinite(data.x, -radius, radius, 0),
+          y: clampFinite(data.y, -50, 30000, 420),
+          z: clampFinite(data.z, -radius, radius, 500),
           vx: 0,
           vy: 0,
           vz: -80,
           pitch: 0,
           yaw: 0,
           roll: 0,
-          hp: Number(data.maxHp ?? 120),
-          maxHp: Number(data.maxHp ?? 120),
+          hp: maxHp,
+          maxHp,
           kills: existing?.kills ?? 0,
           team,
           lastSeen: Date.now(),
@@ -178,17 +199,18 @@ async function startServer() {
       self.lastSeen = Date.now();
 
       if (type === 'pilot:state') {
-        self.x = Number(data.x ?? self.x);
-        self.y = Number(data.y ?? self.y);
-        self.z = Number(data.z ?? self.z);
-        self.vx = Number(data.vx ?? self.vx);
-        self.vy = Number(data.vy ?? self.vy);
-        self.vz = Number(data.vz ?? self.vz);
-        self.pitch = Number(data.pitch ?? self.pitch);
-        self.yaw = Number(data.yaw ?? self.yaw);
-        self.roll = Number(data.roll ?? self.roll);
-        self.hp = Number(data.hp ?? self.hp);
-        self.airframeId = (data.airframeId as AirframeId) || self.airframeId;
+        const sanitized = sanitizePilotState(data, self.theaterId, self);
+        self.x = sanitized.x;
+        self.y = sanitized.y;
+        self.z = sanitized.z;
+        self.vx = sanitized.vx;
+        self.vy = sanitized.vy;
+        self.vz = sanitized.vz;
+        self.pitch = sanitized.pitch;
+        self.yaw = sanitized.yaw;
+        self.roll = sanitized.roll;
+        self.hp = sanitized.hp;
+        self.airframeId = sanitized.airframeId;
 
         broadcastToRoom(
           self.theaterId,
@@ -210,30 +232,23 @@ async function startServer() {
           ws,
         );
       } else if (type === 'ordnance:fire') {
+        const sanitizedOrd = sanitizeOrdnanceFire(data, self.theaterId, self);
+        if (!sanitizedOrd) return;
         broadcastToRoom(
           self.theaterId,
           {
             type: 'ordnance:fire',
             ownerId: self.id,
             callsign: self.callsign,
-            weaponId: data.weaponId as WeaponId,
-            x: Number(data.x ?? self.x),
-            y: Number(data.y ?? self.y),
-            z: Number(data.z ?? self.z),
-            vx: Number(data.vx ?? self.vx),
-            vy: Number(data.vy ?? self.vy),
-            vz: Number(data.vz ?? self.vz),
-            targetX: Number(data.targetX ?? 0),
-            targetY: Number(data.targetY ?? 0),
-            targetZ: Number(data.targetZ ?? 0),
+            ...sanitizedOrd,
           },
           ws,
         );
       } else if (type === 'target:damage') {
         const room = getOrCreateRoom(self.theaterId);
-        const targetId = String(data.targetId ?? '');
-        const dmg = Math.max(0, Math.min(500, Number(data.damage ?? 0)));
-        if (targetId in room.targetHp && room.targetHp[targetId] > 0) {
+        const targetId = typeof data.targetId === 'string' ? data.targetId.slice(0, 64) : '';
+        const dmg = sanitizeDamageAmount(data.damage, 250);
+        if (targetId && dmg > 0 && targetId in room.targetHp && room.targetHp[targetId] > 0) {
           room.targetHp[targetId] = Math.max(0, room.targetHp[targetId] - dmg);
           if (room.targetHp[targetId] === 0) {
             self.kills += 1;
@@ -255,12 +270,14 @@ async function startServer() {
           targetHp: room.targetHp,
         });
       } else if (type === 'env:sync') {
+        const sanitizedEnv = sanitizeEnvSync(data);
+        if (!sanitizedEnv) return;
         const room = getOrCreateRoom(self.theaterId);
-        if (typeof data.weatherId === 'string') {
-          room.weatherId = data.weatherId as WeatherId;
+        if (sanitizedEnv.weatherId !== undefined) {
+          room.weatherId = sanitizedEnv.weatherId;
         }
-        if (typeof data.utcHours === 'number') {
-          room.utcHours = data.utcHours;
+        if (sanitizedEnv.utcHours !== undefined) {
+          room.utcHours = sanitizedEnv.utcHours;
         }
         broadcastToRoom(
           self.theaterId,
@@ -273,19 +290,25 @@ async function startServer() {
           ws,
         );
       } else if (type === 'cyber:attack') {
+        const sanitizedCyber = sanitizeCyberAttack(data, 150);
+        if (!sanitizedCyber) return;
         const room = getOrCreateRoom(self.theaterId);
-        const targetId = String(data.targetId ?? '');
-        const payloadId = String(data.payloadId ?? 'radar_spoof') as CyberPayloadId;
-        const dmg = Math.max(0, Math.min(200, Number(data.damageDealt ?? 0)));
-        if (targetId in room.targetHp && dmg > 0 && room.targetHp[targetId] > 0) {
-          room.targetHp[targetId] = Math.max(0, room.targetHp[targetId] - dmg);
-          if (room.targetHp[targetId] === 0) {
+        if (
+          sanitizedCyber.targetId in room.targetHp &&
+          sanitizedCyber.damageDealt > 0 &&
+          room.targetHp[sanitizedCyber.targetId] > 0
+        ) {
+          room.targetHp[sanitizedCyber.targetId] = Math.max(
+            0,
+            room.targetHp[sanitizedCyber.targetId] - sanitizedCyber.damageDealt,
+          );
+          if (room.targetHp[sanitizedCyber.targetId] === 0) {
             self.kills += 1;
           }
           broadcastToRoom(self.theaterId, {
             type: 'target:hp',
-            targetId,
-            hp: room.targetHp[targetId],
+            targetId: sanitizedCyber.targetId,
+            hp: room.targetHp[sanitizedCyber.targetId],
             attackerCallsign: self.callsign,
           });
         }
@@ -295,8 +318,8 @@ async function startServer() {
             type: 'cyber:attack',
             attackerId: self.id,
             attackerCallsign: self.callsign,
-            targetId,
-            payloadId,
+            targetId: sanitizedCyber.targetId,
+            payloadId: sanitizedCyber.payloadId,
           },
           ws,
         );
@@ -306,6 +329,7 @@ async function startServer() {
     ws.on('close', () => {
       const pilotId = clientSockets.get(ws);
       clientSockets.delete(ws);
+      socketRateLimiter.clear(assignedId);
       if (pilotId) {
         const pilot = pilots.get(pilotId);
         pilots.delete(pilotId);

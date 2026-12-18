@@ -5,7 +5,19 @@ import {
   DEFAULT_SETTINGS,
   GameSettings,
   GraphicsPreset,
+  KeybindAction,
 } from '../sim/settings';
+
+const KEYBIND_LABELS: Array<{ action: KeybindAction; label: string }> = [
+  { action: 'fire', label: 'Fire Active Ordnance' },
+  { action: 'cycleTarget', label: 'Cycle & Lock Target' },
+  { action: 'markRecon', label: 'Mark Recon Target' },
+  { action: 'flares', label: 'Deploy IR Flares / Chaff' },
+  { action: 'gear', label: 'Toggle Landing Gear' },
+  { action: 'cycleFireMode', label: 'Cycle Gun Fire Mode' },
+  { action: 'kamikaze', label: 'Arm Terminal Strike' },
+  { action: 'cyber', label: 'Purge Cyber Intrusion' },
+];
 
 interface SettingsModalProps {
   open: boolean;
@@ -21,6 +33,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = useState<'controls' | 'graphics' | 'gameplay'>('controls');
+  const [listeningAction, setListeningAction] = useState<KeybindAction | null>(null);
+  const [bindConflictMsg, setBindConflictMsg] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -225,6 +239,64 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     />
                   </div>
 
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="aim-deadzone" className="text-slate-200 font-medium">
+                        Aim Micro-Deadzone
+                      </label>
+                      <span className="font-mono-tabular text-amber-300 font-bold">
+                        {settings.controls.deadzonePx} px
+                      </span>
+                    </div>
+                    <input
+                      id="aim-deadzone"
+                      type="range"
+                      min={0}
+                      max={12}
+                      step={1}
+                      value={settings.controls.deadzonePx}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          controls: {
+                            ...settings.controls,
+                            deadzonePx: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-amber-400 cursor-pointer"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="aim-curve" className="text-slate-200 font-medium">
+                        Aim Response Curve Exponent
+                      </label>
+                      <span className="font-mono-tabular text-sky-300 font-bold">
+                        {settings.controls.responseCurve.toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      id="aim-curve"
+                      type="range"
+                      min={1.0}
+                      max={2.2}
+                      step={0.05}
+                      value={settings.controls.responseCurve}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          controls: {
+                            ...settings.controls,
+                            responseCurve: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="w-full accent-sky-400 cursor-pointer"
+                    />
+                  </div>
+
                   <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer pt-1">
                     <span>Invert Mouse &amp; Pitch Y-Axis</span>
                     <input
@@ -234,6 +306,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChangeSettings({
                           ...settings,
                           controls: { ...settings.controls, invertY: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 accent-amber-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                    <span>Invert Horizontal Aim X-Axis</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.controls.invertX}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          controls: { ...settings.controls, invertX: e.target.checked },
                         })
                       }
                       className="w-4 h-4 accent-amber-400"
@@ -260,30 +347,78 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Keybind Reference */}
-              <div className="bg-slate-900/75 border border-slate-800 rounded p-4">
-                <h3 className="text-sm font-semibold text-white mb-3">PC Gamer Bindings</h3>
-                <div className="space-y-2 text-xs font-mono-tabular">
-                  {[
-                    ['Mouse Move', 'Adjust World-Space Aim Reticle (Click Canvas to Lock)'],
-                    ['Left Click / Space', 'Fire / Release Active Ordnance'],
-                    ['Right Click / Z', 'Toggle Sniper Target Zoom'],
-                    ['Scroll Wheel / Shift / Ctrl', 'Throttle & WEP (110%)'],
-                    ['W / S / A / D / Q / E', 'Manual Pitch / Roll / Rudder Override'],
-                    ['1 – 4', 'Select Hardpoint Ordnance Slot'],
-                    ['Tab', 'Cycle & Lock Next Target'],
-                    ['F', 'Deploy IR Flares & Chaff'],
-                    ['Hold C', 'Free-Look Around Aircraft (Freezes Aim)'],
-                    ['U / K / H / O', 'Camera / Cyber EW / Hangar / Settings'],
-                  ].map(([k, desc]) => (
-                    <div
-                      key={k}
-                      className="flex items-center justify-between gap-2 py-1 border-b border-slate-800/70 last:border-0"
-                    >
-                      <span className="text-amber-300 font-semibold">{k}</span>
-                      <span className="text-slate-300 text-right">{desc}</span>
-                    </div>
-                  ))}
+              {/* Interactive Keybind Customizer */}
+              <div className="bg-slate-900/75 border border-slate-800 rounded p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold text-white">Action Keybinds</h3>
+                  <span className="text-[11px] text-slate-400">Click binding, press key</span>
+                </div>
+                {bindConflictMsg && (
+                  <div className="px-2.5 py-1.5 rounded bg-rose-950/80 border border-rose-500/50 text-[11px] text-rose-200">
+                    {bindConflictMsg}
+                  </div>
+                )}
+                <div className="space-y-1.5 text-xs font-mono-tabular">
+                  {KEYBIND_LABELS.map(({ action, label }) => {
+                    const code = settings.controls.keybinds[action];
+                    const isListening = listeningAction === action;
+                    return (
+                      <div
+                        key={action}
+                        className="flex items-center justify-between gap-2 py-1 border-b border-slate-800/70 last:border-0"
+                      >
+                        <span className="text-slate-300">{label}</span>
+                        <button
+                          type="button"
+                          onKeyDown={(e) => {
+                            if (!isListening) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (e.code === 'Escape') {
+                              setListeningAction(null);
+                              setBindConflictMsg(null);
+                              return;
+                            }
+                            const conflictEntry = KEYBIND_LABELS.find(
+                              (other) =>
+                                other.action !== action &&
+                                settings.controls.keybinds[other.action] === e.code,
+                            );
+                            if (conflictEntry) {
+                              setBindConflictMsg(`${e.code} is already assigned to "${conflictEntry.label}".`);
+                              return;
+                            }
+                            setBindConflictMsg(null);
+                            setListeningAction(null);
+                            onChangeSettings({
+                              ...settings,
+                              controls: {
+                                ...settings.controls,
+                                keybinds: {
+                                  ...settings.controls.keybinds,
+                                  [action]: e.code,
+                                },
+                              },
+                            });
+                          }}
+                          onClick={() => {
+                            setBindConflictMsg(null);
+                            setListeningAction(isListening ? null : action);
+                          }}
+                          className={`px-2.5 py-1 rounded border text-[11px] font-bold cursor-pointer ${
+                            isListening
+                              ? 'bg-amber-500 text-slate-950 border-amber-300'
+                              : 'bg-slate-950 border-slate-700 text-amber-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {isListening ? 'Press Key…' : code}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
+                  <div>Fixed axes: Mouse Move (Aim), Hold C (Free-Look), RMB/Z (Zoom), W/S/A/D/Q/E (Manual).</div>
                 </div>
               </div>
             </div>
@@ -475,16 +610,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }`}
                 >
                   <div className="text-xs font-bold text-amber-300">
-                    Realistic 6-DOF Sim (RB/SB Envelope)
+                    Realistic 6-DOF Sim (RB Envelope)
                   </div>
                   <p className="text-[11px] text-slate-400 mt-1">
                     True wing loading drag, genuine AoA stall departure, and full atmospheric turbulence shear.
                   </p>
                 </button>
+                <button
+                  type="button"
+                  data-testid="flight-model-simulator"
+                  onClick={() =>
+                    onChangeSettings({
+                      ...settings,
+                      gameplay: { ...settings.gameplay, flightModel: 'simulator' },
+                    })
+                  }
+                  className={`w-full p-3.5 rounded border text-left cursor-pointer ${
+                    settings.gameplay.flightModel === 'simulator'
+                      ? 'bg-sky-500/15 border-sky-400 text-white'
+                      : 'bg-slate-900/75 border-slate-800 text-slate-300 hover:border-slate-600'
+                  }`}
+                >
+                  <div className="text-xs font-bold text-sky-300">
+                    Simulator Preset (Full Aerodynamic Authority)
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    No artificial roll auto-center damping, torque/P-factor effects, stall nose-drop, and runway gear rollout physics.
+                  </p>
+                </button>
               </div>
 
               <div className="space-y-4">
-                <h3 className="text-sm font-semibold text-white">Avionics &amp; HUD Preferences</h3>
+                <h3 className="text-sm font-semibold text-white">Avionics, Accessibility &amp; UI</h3>
                 <div className="bg-slate-900/75 border border-slate-800 rounded p-4 space-y-3">
                   <div>
                     <div className="text-xs text-slate-300 mb-2 font-medium">Airspeed &amp; Altitude Units</div>
@@ -538,6 +695,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         onChangeSettings({
                           ...settings,
                           gameplay: { ...settings.gameplay, radarWarningAudio: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 accent-sky-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                    <span>High-Contrast Dual-Stroke Reticle</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.gameplay.highContrastReticle}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          gameplay: { ...settings.gameplay, highContrastReticle: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 accent-sky-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                    <span>Colorblind-Safe HUD Palette (Cyan / Amber)</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.gameplay.colorblindSafe}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          gameplay: { ...settings.gameplay, colorblindSafe: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 accent-sky-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                    <span>Reduced Motion HUD Transitions</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.gameplay.reducedMotion}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          gameplay: { ...settings.gameplay, reducedMotion: e.target.checked },
+                        })
+                      }
+                      className="w-4 h-4 accent-sky-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between text-xs text-slate-200 cursor-pointer">
+                    <span>RTL Layout Mirroring</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.gameplay.rtlUi}
+                      onChange={(e) =>
+                        onChangeSettings({
+                          ...settings,
+                          gameplay: { ...settings.gameplay, rtlUi: e.target.checked },
                         })
                       }
                       className="w-4 h-4 accent-sky-400"

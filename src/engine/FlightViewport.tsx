@@ -2,6 +2,11 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { AIRFRAMES, WEAPONS } from '../sim/arsenalData';
 import { AarEventType } from '../sim/aarLogger';
 import { computeLeadPoint, aimAnglesToDirection, clampAimPitchRad, wrapAngleRad } from '../sim/flightPhysics';
@@ -29,25 +34,33 @@ import {
   GunFireMode,
   HudSnapshot,
   LoadoutConfig,
+  MissionModeId,
   PilotSkillBonuses,
   RemotePilotState,
+  ReplayKeyframe,
   SandboxConfig,
+  ScenarioDefinition,
   TheaterId,
   WeaponId,
+  WeaponSlotId,
   WeatherId,
 } from '../sim/types';
+import { checkWeaponCompatibility } from '../sim/weaponCompatibility';
 import { STAGE_A_PATHS } from '../assets/assetManifest';
 import { CyberTargetOption } from '../components/CyberWarfareModal';
 import { sharedAssetPipeline } from './assetPipeline';
 import { TacticalAudioSynth } from './audioSynth';
 import { buildDroneMesh, buildOrdnanceMesh, buildTargetStructure, DroneMeshHandle } from './droneModels';
-import { buildTheaterTerrain } from './terrainEngine';
+import { buildTheaterTerrain, stepTerrainProps } from './terrainEngine';
 
 export interface SimCommandBridge {
   resetSortie: (theaterId?: TheaterId) => void;
   setActiveSlot: (slot: number) => void;
   fireActiveOrdnance: () => void;
   cycleFireMode: () => GunFireMode;
+  toggleGear: () => boolean;
+  repairAllComponents: () => void;
+  getReplayKeyframes: () => ReplayKeyframe[];
   requestPointerLock: () => void;
   cycleTarget: () => void;
   markReconTarget: () => { marked: boolean; targetName: string | null };
@@ -90,6 +103,8 @@ interface FlightViewportProps {
   theaterId: TheaterId;
   weatherId: WeatherId;
   utcHours: number;
+  missionMode?: MissionModeId;
+  scenario?: ScenarioDefinition | null;
   loadout: LoadoutConfig;
   sandbox: SandboxConfig;
   settings: GameSettings;
@@ -171,6 +186,8 @@ function toSimWorldConfig(p: FlightViewportProps): SimWorldConfig {
     theaterId: p.theaterId,
     weatherId: p.weatherId,
     utcHours: p.utcHours,
+    missionMode: p.missionMode ?? p.scenario?.missionMode ?? 'combined_ops',
+    scenario: p.scenario ?? null,
     loadout: p.loadout,
     sandbox: p.sandbox,
     skillBonuses: p.skillBonuses,
@@ -255,7 +272,9 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
     renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    const initW = container.clientWidth || window.innerWidth;
+    const initH = container.clientHeight || window.innerHeight;
+    renderer.setSize(initW, initH);
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
@@ -270,10 +289,57 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(
       62,
-      (container.clientWidth || window.innerWidth) / (container.clientHeight || window.innerHeight),
+      initW / initH,
       0.5,
       14000,
     );
+
+    // GPU-only Post-Processing Pipeline (skipped cleanly on Software WebGL)
+    let composer: EffectComposer | null = null;
+    let bloomPass: UnrealBloomPass | null = null;
+    let cinemaPass: ShaderPass | null = null;
+    if (!isSoftwareGl) {
+      composer = new EffectComposer(renderer);
+      composer.addPass(new RenderPass(scene, camera));
+      bloomPass = new UnrealBloomPass(new THREE.Vector2(initW, initH), 0.36, 0.52, 0.86);
+      composer.addPass(bloomPass);
+      cinemaPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uSpeedFactor: { value: 0.0 },
+          uHitFlash: { value: 0.0 },
+        },
+        vertexShader: `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D tDiffuse;
+          uniform float uSpeedFactor;
+          uniform float uHitFlash;
+          varying vec2 vUv;
+          void main() {
+            vec2 centered = vUv - 0.5;
+            float dist = length(centered);
+            vec2 dir = dist > 0.0001 ? centered / dist : vec2(0.0);
+            float ca = uSpeedFactor * 0.0028 * smoothstep(0.28, 0.72, dist);
+            float r = texture2D(tDiffuse, vUv + dir * ca).r;
+            float g = texture2D(tDiffuse, vUv).g;
+            float b = texture2D(tDiffuse, vUv - dir * ca).b;
+            vec3 col = vec3(r, g, b);
+            float vignette = 1.0 - smoothstep(0.45, 0.95, dist) * (0.18 + uSpeedFactor * 0.12);
+            col *= vignette;
+            col = mix(col, vec3(0.95, 0.18, 0.1), clamp(uHitFlash * 0.25, 0.0, 0.25) * smoothstep(0.25, 0.75, dist));
+            gl_FragColor = vec4(col, 1.0);
+          }
+        `,
+      });
+      composer.addPass(cinemaPass);
+      composer.addPass(new OutputPass());
+    }
 
     sharedAssetPipeline.bindRenderer(renderer);
 
@@ -394,6 +460,39 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
     });
     let flashLightCursor = 0;
 
+    // Muzzle Flash Light + Additive Cone & Supersonic Prandtl-Glauert Vapor Shock Cone
+    const muzzleFlashLight = new THREE.PointLight(0xfbbf24, 0, 55, 2);
+    scene.add(muzzleFlashLight);
+    const muzzleFlashGeo = new THREE.ConeGeometry(0.56, 3.2, 8, 1, true);
+    muzzleFlashGeo.rotateX(-Math.PI / 2);
+    muzzleFlashGeo.translate(0, 0, -1.6);
+    const muzzleFlashMat = new THREE.MeshBasicMaterial({
+      color: 0xffedd5,
+      transparent: true,
+      opacity: 0.9,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const muzzleFlashMesh = new THREE.Mesh(muzzleFlashGeo, muzzleFlashMat);
+    muzzleFlashMesh.visible = false;
+    scene.add(muzzleFlashMesh);
+    let muzzleFlashTimer = 0;
+
+    const vaporConeGeo = new THREE.ConeGeometry(2.8, 3.6, 20, 1, true);
+    vaporConeGeo.rotateX(-Math.PI / 2);
+    const vaporConeMat = new THREE.MeshBasicMaterial({
+      color: 0xf8fafc,
+      transparent: true,
+      opacity: 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const vaporConeMesh = new THREE.Mesh(vaporConeGeo, vaporConeMat);
+    vaporConeMesh.visible = false;
+    scene.add(vaporConeMesh);
+
     function spawnShockwave(x: number, y: number, z: number, scale = 1.0) {
       const sw = shockwaves[shockwaveCursor];
       shockwaveCursor = (shockwaveCursor + 1) % SHOCKWAVE_POOL_SIZE;
@@ -414,9 +513,10 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       fl.intensity = 18000 * scale;
     }
 
-    // Pooled Soft Camera-Facing Wispy Billboard Particle Cloud (Zero-GC ShaderMaterial)
-    const PARTICLE_COUNT = 320;
+    // Pooled Soft Camera-Facing Billowy Billboard Particle Cloud (Zero-GC ShaderMaterial + Python explosion_puff.png)
+    const PARTICLE_COUNT = 420;
     const smokeTex = createSoftSmokeSpriteTexture();
+    let ownedSmokeTex: THREE.CanvasTexture | null = smokeTex;
     const pPositions = new Float32Array(PARTICLE_COUNT * 3);
     const pColors = new Float32Array(PARTICLE_COUNT * 3);
     const pSizes = new Float32Array(PARTICLE_COUNT);
@@ -435,7 +535,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
     const particleMat = new THREE.ShaderMaterial({
       uniforms: {
         uMap: { value: smokeTex },
-        uProjScale: { value: (container.clientHeight || window.innerHeight) * 0.85 },
+        uProjScale: { value: initH * 0.85 },
       },
       vertexShader: `
         attribute float aSize;
@@ -448,7 +548,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           vColor = aColor;
           vAlpha = aAlpha;
           vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
-          gl_PointSize = aAlpha <= 0.001 ? 0.0 : clamp(aSize * (uProjScale / max(6.0, -mvPosition.z)), 2.0, 220.0);
+          gl_PointSize = aAlpha <= 0.001 ? 0.0 : clamp(aSize * (uProjScale / max(6.0, -mvPosition.z)), 2.0, 260.0);
           gl_Position = projectionMatrix * mvPosition;
         }
       `,
@@ -468,6 +568,19 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       depthWrite: false,
       blending: THREE.NormalBlending,
     });
+    sharedAssetPipeline
+      .loadTexture(STAGE_A_PATHS.textures.explosionPuff, { srgb: true, repeatX: 1, repeatY: 1 })
+      .then((puffTex) => {
+        if (disposed) return;
+        puffTex.wrapS = THREE.ClampToEdgeWrapping;
+        puffTex.wrapT = THREE.ClampToEdgeWrapping;
+        particleMat.uniforms.uMap.value = puffTex;
+        if (ownedSmokeTex) {
+          ownedSmokeTex.dispose();
+          ownedSmokeTex = null;
+        }
+      })
+      .catch(() => {});
     const particlePoints = new THREE.Points(particleGeo, particleMat);
     particlePoints.frustumCulled = false;
     scene.add(particlePoints);
@@ -554,6 +667,9 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
     const aiMeshes = new Map<string, DroneMeshHandle>();
     const remoteMeshes = new Map<string, DroneMeshHandle>();
     const ordnanceMeshes = new Map<string, THREE.Group>();
+    const checkpointRings: THREE.Mesh[] = [];
+    let checkpointGroupRef: THREE.Group | null = null;
+    let propGroupRef: THREE.Group | null = null;
     let cloudGroupRef: THREE.Group | null = null;
     let terrainDisposeToken: { disposed: boolean } | null = null;
     let lastResScale = propsRef.current.settings.graphics.resolutionScale;
@@ -580,6 +696,16 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       appliedAimSensitivity: propsRef.current.settings.controls.mouseSensitivity,
       appliedFreeLookSensitivity: propsRef.current.settings.controls.freeLookSensitivity,
     };
+    let lmbFireCount = 0;
+    let lastWeaponEvent: {
+      source: 'lmb' | 'space' | 'bridge' | 'hold' | 'fire_mode';
+      slot: number;
+      weaponId: WeaponSlotId;
+      fireMode: GunFireMode;
+      ammoRemaining: number;
+      fired: boolean;
+      tSec: number;
+    } | null = null;
     let zoomHeld = false;
     let zoomToggled = false;
     let hdriOwned = false;
@@ -621,12 +747,29 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         isSoftwareGl,
       );
       terrainDisposeToken = disposeToken;
+      propGroupRef = propGroup;
       theaterGroup.add(terrainMesh);
       theaterGroup.add(propGroup);
       if (waterMesh) theaterGroup.add(waterMesh);
       cloudGroupRef = cloudGroup;
       cloudGroup.visible = propsRef.current.settings.graphics.clouds;
       theaterGroup.add(cloudGroup);
+
+      checkpointRings.length = 0;
+      checkpointGroupRef = new THREE.Group();
+      for (const cp of world.checkpoints) {
+        const ringGeo = new THREE.TorusGeometry(Math.max(18, cp.radiusM * 0.48), 1.6, 10, 28);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.72,
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.position.set(cp.x, cp.y, cp.z);
+        checkpointGroupRef.add(ring);
+        checkpointRings.push(ring);
+      }
+      theaterGroup.add(checkpointGroupRef);
 
       const { theater } = world.getEnvironmentSnapshot();
       for (const lm of world.landmarks) {
@@ -711,6 +854,16 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
             if (ev.kind === 'cannon') {
               audio.playCannonShot(coords, ev.gunProfile);
               rotarySpinRate = Math.min(54, rotarySpinRate + 26);
+              muzzleFlashTimer = 0.08;
+              if (coords) {
+                muzzleFlashLight.position.set(coords.x, coords.y, coords.z);
+                muzzleFlashLight.intensity = 1150;
+                muzzleFlashMesh.position.set(coords.x, coords.y, coords.z);
+                muzzleFlashMesh.rotation.set(world.drone.pitch, world.drone.yaw, Math.random() * Math.PI * 2, 'YXZ');
+                muzzleFlashMesh.scale.setScalar(0.95 + Math.random() * 0.45);
+                muzzleFlashMesh.visible = true;
+                spawnParticleBurst(coords.x, coords.y, coords.z, 3, 14, 0.72, 1.0, 0.78, 0.35, 0.30);
+              }
             } else if (ev.kind === 'glide_release') audio.playGlideRelease(coords);
             else if (ev.kind === 'missile_launch') audio.playMissileLaunch(Boolean(ev.isBallistic), coords);
             else if (ev.kind === 'lock_chirp') audio.playLockChirp();
@@ -753,6 +906,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
 
       if (propsRef.current.phase !== 'playing') return;
 
+      const kb = propsRef.current.settings.controls.keybinds;
+
       if (code === 'Digit1') {
         world.setActiveSlot(0);
         hudEmitAccum = 0.1;
@@ -765,15 +920,24 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       } else if (code === 'Digit4') {
         world.setActiveSlot(3);
         hudEmitAccum = 0.1;
-      } else if (code === 'Tab') {
+      } else if (code === kb.cycleTarget) {
         e.preventDefault();
         dispatchSimEvents(world.cycleTarget(propsRef.current.remotePilots));
         hudEmitAccum = 0.1;
-      } else if (code === 'Space') {
+      } else if (code === kb.fire) {
         e.preventDefault();
         if (!e.repeat) {
           const res = world.fireActiveOrdnance(true, propsRef.current.remotePilots);
           dispatchSimEvents(res.events);
+          lastWeaponEvent = {
+            source: 'space',
+            slot: world.activeSlot,
+            weaponId: world.config.loadout.slots[world.activeSlot],
+            fireMode: world.getActiveFireMode(),
+            ammoRemaining: world.slotAmmo[world.activeSlot],
+            fired: res.fired,
+            tSec: Number(world.sortieTimeSec.toFixed(2)),
+          };
           if (res.fired) hudEmitAccum = 0.1;
         }
       } else if (code === 'KeyL') {
@@ -785,12 +949,18 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
             requestCanvasPointerLock();
           }
         }
-      } else if (code === 'KeyF') {
+      } else if (code === kb.flares) {
         e.preventDefault();
         const res = world.deployFlares(true);
         dispatchSimEvents(res.events);
         if (res.ok) hudEmitAccum = 0.1;
-      } else if (code === 'KeyB') {
+      } else if (code === kb.gear && !e.repeat) {
+        e.preventDefault();
+        const res = world.toggleGear();
+        audio.playGearToggle();
+        dispatchSimEvents(res.events);
+        hudEmitAccum = 0.1;
+      } else if (code === kb.kamikaze || code === 'KeyB') {
         e.preventDefault();
         const res = world.armKamikazeDive(true);
         dispatchSimEvents(res.events);
@@ -798,14 +968,23 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       } else if (code === 'KeyZ') {
         e.preventDefault();
         zoomToggled = !zoomToggled;
-      } else if (code === 'KeyR' && !e.repeat) {
+      } else if (code === kb.cycleFireMode && !e.repeat) {
         const activeW = world.config.loadout.slots[world.activeSlot];
-        if (WEAPONS[activeW]?.category === 'cannon') {
+        if (activeW && WEAPONS[activeW]?.category === 'cannon') {
           e.preventDefault();
-          world.cycleActiveFireMode();
+          const nextMode = world.cycleActiveFireMode();
+          lastWeaponEvent = {
+            source: 'fire_mode',
+            slot: world.activeSlot,
+            weaponId: activeW,
+            fireMode: nextMode,
+            ammoRemaining: world.slotAmmo[world.activeSlot],
+            fired: false,
+            tSec: Number(world.sortieTimeSec.toFixed(2)),
+          };
           hudEmitAccum = 0.1;
         }
-      } else if (code === 'KeyT' && !e.repeat) {
+      } else if (code === kb.markRecon && !e.repeat) {
         e.preventDefault();
         const res = world.markReconTarget();
         dispatchSimEvents(res.events);
@@ -928,8 +1107,18 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
 
       if (e.button === 0) {
         mouseFireHeld = true;
+        lmbFireCount += 1;
         const res = world.fireActiveOrdnance(true, p.remotePilots);
         dispatchSimEvents(res.events);
+        lastWeaponEvent = {
+          source: 'lmb',
+          slot: world.activeSlot,
+          weaponId: world.config.loadout.slots[world.activeSlot],
+          fireMode: world.getActiveFireMode(),
+          ammoRemaining: world.slotAmmo[world.activeSlot],
+          fired: res.fired,
+          tSec: Number(world.sortieTimeSec.toFixed(2)),
+        };
         if (res.fired) hudEmitAccum = 0.1;
       } else if (e.button === 2) {
         zoomHeld = true;
@@ -999,13 +1188,43 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       fireActiveOrdnance: () => {
         const res = world.fireActiveOrdnance(propsRef.current.phase === 'playing', propsRef.current.remotePilots);
         dispatchSimEvents(res.events);
+        lastWeaponEvent = {
+          source: 'bridge',
+          slot: world.activeSlot,
+          weaponId: world.config.loadout.slots[world.activeSlot],
+          fireMode: world.getActiveFireMode(),
+          ammoRemaining: world.slotAmmo[world.activeSlot],
+          fired: res.fired,
+          tSec: Number(world.sortieTimeSec.toFixed(2)),
+        };
         if (res.fired) hudEmitAccum = 0.1;
       },
       cycleFireMode: () => {
         const nextMode = world.cycleActiveFireMode();
+        lastWeaponEvent = {
+          source: 'fire_mode',
+          slot: world.activeSlot,
+          weaponId: world.config.loadout.slots[world.activeSlot],
+          fireMode: nextMode,
+          ammoRemaining: world.slotAmmo[world.activeSlot],
+          fired: false,
+          tSec: Number(world.sortieTimeSec.toFixed(2)),
+        };
         hudEmitAccum = 0.1;
         return nextMode;
       },
+      toggleGear: () => {
+        const res = world.toggleGear();
+        audio.playGearToggle();
+        dispatchSimEvents(res.events);
+        hudEmitAccum = 0.1;
+        return res.deployed;
+      },
+      repairAllComponents: () => {
+        dispatchSimEvents(world.repairAllComponents());
+        hudEmitAccum = 0.1;
+      },
+      getReplayKeyframes: () => [...world.replayKeyframes],
       requestPointerLock: requestCanvasPointerLock,
       cycleTarget: () => {
         dispatchSimEvents(world.cycleTarget(propsRef.current.remotePilots));
@@ -1054,12 +1273,15 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       },
     };
 
+    let trailAccum = 0;
     const handleResize = () => {
       const w = container.clientWidth || window.innerWidth;
       const h = container.clientHeight || window.innerHeight;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      composer?.setSize(w, h);
+      bloomPass?.setSize(w, h);
       particleMat.uniforms.uProjScale.value = h * 0.85;
     };
     window.addEventListener('resize', handleResize);
@@ -1119,12 +1341,36 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
             activeFireMode: world.getActiveFireMode(),
             slotAmmo: [...world.slotAmmo],
             activeOrdnanceCount: world.activeOrdnance.length,
+            lmbFireCount,
+            lastWeaponEvent,
+            weaponCompatibility: world.config.loadout.slots.map((wId, idx) => {
+              const evalRes = checkWeaponCompatibility(
+                world.config.loadout.airframeId,
+                wId,
+                world.config.sandbox.enabled,
+              );
+              return {
+                slotIndex: idx,
+                weaponId: wId,
+                compatible: evalRes.compatible,
+                gameplayCompatible: evalRes.gameplayCompatible,
+                historicallyDocumented: evalRes.historicallyDocumented,
+                sandboxOverrideUsed: evalRes.sandboxOverrideUsed,
+              };
+            }),
           },
           mission: {
+            mode: world.mission.mode,
             phase: world.mission.phase,
             phaseNumber: world.mission.phaseNumber,
             markedTargetIds: [...world.mission.markedTargetIds],
             reconScanProgress: Number(world.mission.reconScanProgress.toFixed(2)),
+            checkpointsCleared: world.checkpointsCleared,
+            totalCheckpoints: world.checkpoints.length,
+            gearDeployed: world.gearDeployed,
+            onGround: world.drone.onGround,
+            conditions: { ...world.conditions },
+            replayKeyframeCount: world.replayKeyframes.length,
             convoyLandmark: (() => {
               const c = world.landmarks.find((l) => l.type === 'convoy');
               return c
@@ -1252,13 +1498,14 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       }
       if (Math.abs(gfx.resolutionScale - lastResScale) > 0.01) {
         lastResScale = gfx.resolutionScale;
+        const rw = mountRef.current?.clientWidth || window.innerWidth;
+        const rh = mountRef.current?.clientHeight || window.innerHeight;
         renderer.setPixelRatio(
           isSoftwareGl ? 1 : Math.min(2, (window.devicePixelRatio || 1) * gfx.resolutionScale),
         );
-        renderer.setSize(
-          mountRef.current?.clientWidth || window.innerWidth,
-          mountRef.current?.clientHeight || window.innerHeight,
-        );
+        renderer.setSize(rw, rh);
+        composer?.setSize(rw, rh);
+        bloomPass?.setSize(rw, rh);
       }
 
       // Phase & Camera-Mode Lifecycle (release pointer lock & purge stale mouse deltas on pause/modals/switch)
@@ -1310,6 +1557,9 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         aimSensitivity: p.settings.controls.mouseSensitivity,
         freeLookSensitivity: p.settings.controls.freeLookSensitivity,
         invertY: p.settings.controls.invertY,
+        invertX: p.settings.controls.invertX,
+        deadzonePx: p.settings.controls.deadzonePx,
+        responseCurve: p.settings.controls.responseCurve,
         aimSmoothing: p.settings.controls.aimSmoothing,
       });
 
@@ -1352,6 +1602,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         eoirPitchOffset = THREE.MathUtils.damp(eoirPitchOffset, 0, 10, visualDt);
       }
 
+      const fireKey = p.settings.controls.keybinds.fire;
       const stepOut = world.stepFrame(
         rawDt,
         p.phase === 'playing',
@@ -1366,7 +1617,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
             p.cameraMode === 'chase' && !freeLookingInput ? consumedMouse.aimDeltaPitchRad : 0,
           aimSmoothing: p.settings.controls.aimSmoothing,
           freeLooking: freeLookingInput,
-          firingHeld: keys.has('Space') || mouseFireHeld,
+          firingHeld: keys.has(fireKey) || mouseFireHeld,
           cameraOrbitMode: p.cameraMode === 'orbit',
           cameraEoirMode: p.cameraMode === 'eoir',
         },
@@ -1423,6 +1674,22 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
       const fogHex = p.weatherId === 'desert_dust' ? 0xb89668 : solar.fogColorHex;
       fog.color.setHex(fogHex);
       fog.density = weather.fogDensity;
+
+      stepTerrainProps(propGroupRef, sortieTimeSec, weather.windHeadingDeg);
+
+      // Update Time Trial / ILS checkpoint gate rings
+      for (let i = 0; i < checkpointRings.length; i++) {
+        const ring = checkpointRings[i];
+        const cleared = i < world.checkpointsCleared;
+        const isCurrent = i === world.checkpointsCleared;
+        ring.visible = !cleared && p.phase === 'playing';
+        const rMat = ring.material as THREE.MeshBasicMaterial;
+        rMat.color.setHex(isCurrent ? 0xf59e0b : 0x38bdf8);
+        rMat.opacity = isCurrent ? 0.92 : 0.42;
+        if (isCurrent) {
+          ring.rotation.z += visualDt * 0.7;
+        }
+      }
 
       // Rotate radar dishes & advance terrain-grounded moving convoys
       for (const lm of world.landmarks) {
@@ -1498,7 +1765,58 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         for (const r of playerMeshHandle.ruddervatorsStbd) r.rotation.x = lastPitchInput * 0.28 - lastYawInput * 0.22;
       }
       for (const glow of playerMeshHandle.exhaustGlows) {
-        glow.scale.setScalar(0.7 + d.throttle * 0.6);
+        const thrustScale = 0.55 + d.throttle * 0.85 + (d.throttle > 1.0 ? 0.35 : 0);
+        glow.scale.set(0.85 + d.throttle * 0.35, 0.85 + d.throttle * 0.35, thrustScale);
+      }
+      if (playerMeshHandle.strobeLights && playerMeshHandle.strobeLights.length > 0) {
+        const strobeOn = (sortieTimeSec % 1.4) < 0.14;
+        for (const st of playerMeshHandle.strobeLights) {
+          st.visible = strobeOn;
+        }
+      }
+
+      // Muzzle flash decay + Transonic Prandtl-Glauert vapor cone + Wingtip/Missile smoke trails
+      if (muzzleFlashTimer > 0) {
+        muzzleFlashTimer -= visualDt;
+        muzzleFlashLight.intensity *= Math.exp(-32 * visualDt);
+        if (muzzleFlashTimer <= 0) {
+          muzzleFlashMesh.visible = false;
+          muzzleFlashLight.intensity = 0;
+        }
+      }
+
+      const inTransonicBand = p.phase === 'playing' && d.mach >= 0.96 && d.mach <= 1.06;
+      vaporConeMesh.visible = inTransonicBand;
+      if (inTransonicBand) {
+        vaporConeMesh.position.set(d.x, d.y, d.z);
+        vaporConeMesh.quaternion.copy(playerMeshHandle.group.quaternion);
+        vaporConeMat.opacity = 0.16 + 0.14 * Math.sin((1.06 - d.mach) * Math.PI * 10);
+      }
+
+      trailAccum += visualDt;
+      if (p.phase === 'playing' && trailAccum >= 0.045) {
+        trailAccum = 0;
+        // Rocket & cruise missile exhaust contrails
+        for (const ord of world.activeOrdnance) {
+          const sp = WEAPONS[ord.weaponId];
+          if (
+            sp &&
+            (sp.category === 'atgm' ||
+              sp.category === 'aam' ||
+              sp.category === 'ballistic_missile' ||
+              sp.category === 'cruise_missile')
+          ) {
+            spawnParticleBurst(ord.x, ord.y, ord.z, 1, 5, 1.35, 0.88, 0.85, 0.8, 0.72);
+          }
+        }
+        // High-G wingtip condensation ribbons
+        if (Math.abs(d.gLoad) >= 2.35 || d.mach >= 0.86) {
+          const wingHalf = 4.4;
+          const cosY = Math.cos(d.yaw);
+          const sinY = Math.sin(d.yaw);
+          spawnParticleBurst(d.x - cosY * wingHalf, d.y + 0.1, d.z + sinY * wingHalf, 1, 2, 0.72, 0.94, 0.96, 1.0, 0.48);
+          spawnParticleBurst(d.x + cosY * wingHalf, d.y + 0.1, d.z - sinY * wingHalf, 1, 2, 0.72, 0.94, 0.96, 1.0, 0.48);
+        }
       }
 
       // Sync AI Squadron Meshes
@@ -1527,6 +1845,10 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           const wings = mesh.getObjectByName('deployWings');
           if (wings) {
             wings.scale.x = ord.wingDeployed ? 1 : 0.15;
+          }
+          const plume = mesh.getObjectByName('plume');
+          if (plume) {
+            plume.scale.set(1, 1, 0.8 + Math.random() * 0.45);
           }
         }
       }
@@ -1608,11 +1930,19 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         pPositions[idx3] = pt.x;
         pPositions[idx3 + 1] = pt.y;
         pPositions[idx3 + 2] = pt.z;
-        pColors[idx3] = pt.r;
-        pColors[idx3 + 1] = pt.g;
-        pColors[idx3 + 2] = pt.b;
-        pSizes[i] = pt.size * (0.65 + progress * 1.45);
-        pAlphas[i] = Math.min(0.85, lifeRatio * lifeRatio * 1.25);
+        // Fireball thermal evolution: hot white-amber core -> smoky charcoal soot
+        if (pt.r > 0.85 && pt.g > 0.35 && pt.b < 0.3) {
+          const cool = Math.min(1, progress * 1.35);
+          pColors[idx3] = pt.r * (1 - cool * 0.72);
+          pColors[idx3 + 1] = pt.g * (1 - cool * 0.78);
+          pColors[idx3 + 2] = pt.b + cool * 0.12;
+        } else {
+          pColors[idx3] = pt.r;
+          pColors[idx3 + 1] = pt.g;
+          pColors[idx3 + 2] = pt.b;
+        }
+        pSizes[i] = pt.size * (0.65 + progress * 1.65);
+        pAlphas[i] = Math.min(0.88, lifeRatio * lifeRatio * 1.3);
       }
       posAttr.needsUpdate = true;
       colAttr.needsUpdate = true;
@@ -1668,10 +1998,11 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         }
         posAttr.needsUpdate = true;
         arcGeo.setDrawRange(0, count);
+        const selSpec = selectedWeaponId ? WEAPONS[selectedWeaponId] : undefined;
         arcMat.color.setHex(
-          WEAPONS[selectedWeaponId].category === 'ballistic_missile'
+          selSpec?.category === 'ballistic_missile'
             ? 0xf59e0b
-            : WEAPONS[selectedWeaponId].category === 'glide_bomb'
+            : selSpec?.category === 'glide_bomb'
               ? 0x06b6d4
               : 0x38bdf8,
         );
@@ -1890,7 +2221,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           const tvx = ai ? ai.vx : rp ? rp.vx : 0;
           const tvy = ai ? ai.vy : rp ? rp.vy : 0;
           const tvz = ai ? ai.vz : rp ? rp.vz : 0;
-          const projSpeed = WEAPONS[selectedWeaponId].initialSpeedMs + 210;
+          const projSpeed = (selectedWeaponId ? WEAPONS[selectedWeaponId]?.initialSpeedMs ?? 520 : 520) + 210;
           const leadPt = computeLeadPoint(
             { x: d.x, y: d.y, z: d.z },
             { x: tgt.x, y: tgt.y, z: tgt.z },
@@ -1900,7 +2231,8 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           leadScreen = projectInViewPct(leadPt.x, leadPt.y, leadPt.z);
         }
 
-        const projSpeedForContacts = WEAPONS[selectedWeaponId].initialSpeedMs + 210;
+        const projSpeedForContacts =
+          (selectedWeaponId ? WEAPONS[selectedWeaponId]?.initialSpeedMs ?? 520 : 520) + 210;
         const airContacts: AirContactHud[] = [];
         for (const bot of world.aiBots) {
           if (bot.hp <= 0) continue;
@@ -1937,6 +2269,7 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           });
         }
 
+        const approach = world.getLandingApproachMetrics();
         p.onHudUpdate({
           airspeedKnots: Math.round(d.airspeedMs * 1.94384),
           groundSpeedKnots: Math.round(d.groundSpeedMs * 1.94384),
@@ -2017,6 +2350,16 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
           reconScanProgress: Number(world.mission.reconScanProgress.toFixed(2)),
           reconScanTargetName:
             world.landmarks.find((l) => l.id === world.mission.reconScanTargetId)?.name ?? null,
+          flightFamily: AIRFRAMES[p.loadout.airframeId].flightFamily,
+          missionMode: world.mission.mode,
+          conditions: { ...world.conditions },
+          gearDeployed: world.gearDeployed,
+          onGround: d.onGround,
+          glideSlopeErrorDeg: approach.glideSlopeErrorDeg,
+          runwayDistM: approach.runwayDistM,
+          checkpointsCleared: world.checkpointsCleared,
+          totalCheckpoints: world.checkpoints.length,
+          scenarioTitle: world.config.scenario?.name ?? null,
         });
       }
 
@@ -2026,7 +2369,16 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         p.onPlayerStateBroadcast(d, sortieTimeSec);
       }
 
-      renderer.render(scene, camera);
+      if (cinemaPass) {
+        cinemaPass.uniforms.uSpeedFactor.value = Math.max(0, Math.min(1, (d.mach - 0.35) * 1.25));
+        cinemaPass.uniforms.uHitFlash.value = Math.min(1, world.trauma * 1.2);
+      }
+
+      if (composer && !isSoftwareGl) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
 
       if (isSoftwareGl) {
         afterDraw(tick);
@@ -2066,7 +2418,11 @@ export const FlightViewport: React.FC<FlightViewportProps> = (props) => {
         initialEnvTex.dispose();
         initialEnvTex = null;
       }
-      smokeTex.dispose();
+      if (ownedSmokeTex) {
+        ownedSmokeTex.dispose();
+        ownedSmokeTex = null;
+      }
+      composer?.dispose();
       delete winAny.__AEROSTRIKE_DEBUG__;
 
       window.removeEventListener('keydown', handleKeyDown);

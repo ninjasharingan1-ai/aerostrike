@@ -37,27 +37,37 @@ import { ControlScheme, FlightModelMode } from '../settings';
 import { computeAtmosphericGravity, computeSolarState } from '../solarGravity';
 import {
   ActiveOrdnanceState,
+  ComponentConditionState,
   CyberPayloadId,
   DroneFlightState,
   GunAudioProfile,
   GunFireMode,
   LoadoutConfig,
+  MissionModeId,
   PilotSkillBonuses,
   PredictedImpact,
   PropulsionSpec,
   RemotePilotState,
+  ReplayKeyframe,
   SandboxConfig,
+  ScenarioCheckpoint,
+  ScenarioDefinition,
   TheaterId,
   TheaterLandmark,
+  WeaponGameplayEvent,
   WeaponId,
+  WeaponSlotId,
   WeatherId,
 } from '../types';
 import { cycleFireMode, getAllowedFireModes, resolveSlotFireMode } from '../weaponCompatibility';
+import { DEFAULT_COMPONENT_CONDITIONS } from '../flightPhysics';
+import { MESA_RUNWAY_CENTER, TIME_TRIAL_CHECKPOINTS } from '../scenarios';
 import { evaluateConvoyKinematics } from './groundConvoys';
 import {
   createInitialMissionState,
   evaluateMissionTransitions,
   markMissionTarget,
+  MISSION_MODE_DESCRIPTIONS,
   MISSION_PHASE_COPY,
   MissionDirectorState,
 } from './missionDirector';
@@ -80,6 +90,8 @@ export interface SimWorldConfig {
   theaterId: TheaterId;
   weatherId: WeatherId;
   utcHours: number;
+  missionMode?: MissionModeId;
+  scenario?: ScenarioDefinition | null;
   loadout: LoadoutConfig;
   sandbox: SandboxConfig;
   skillBonuses: PilotSkillBonuses;
@@ -203,6 +215,7 @@ export type SimEvent =
       vy?: number;
       vz?: number;
     }
+  | { type: 'weapon_event'; event: WeaponGameplayEvent }
   | {
       type: 'game_over';
       victory: boolean;
@@ -213,29 +226,44 @@ export function createInitialDroneState(
   theaterId: TheaterId,
   airframeId: LoadoutConfig['airframeId'],
   skillBonuses: PilotSkillBonuses,
+  scenario?: ScenarioDefinition | null,
 ): DroneFlightState {
   const airframe = AIRFRAMES[airframeId];
   const maxHp = Math.round(airframe.maxHp * skillBonuses.maxHpMult);
-  const spawnX = 0;
-  const spawnZ = 950;
+  const spawnX = scenario?.spawnPos.x ?? 0;
+  const spawnZ = scenario?.spawnPos.z ?? 950;
+  const spawnYaw = scenario ? wrapAngleRad((-scenario.spawnHeadingDeg * Math.PI) / 180) : 0;
   const groundY = Math.max(THEATERS[theaterId].waterLevelM, groundHeightAt(theaterId, spawnX, spawnZ));
-  const initialSpeedMs = 92;
-  const initialAtmos = computeAtmosphericGravity(THEATERS[theaterId].latDeg, groundY + 420 + THEATERS[theaterId].baseElevationM, 0, -initialSpeedMs);
+  const agl = scenario?.spawnPos.y ?? 420;
+  const initialSpeedMs =
+    airframe.flightFamily === 'multirotor'
+      ? 28
+      : airframe.flightFamily === 'jet_fixed_wing'
+        ? 138
+        : 92;
+  const initialVx = -Math.sin(spawnYaw) * initialSpeedMs;
+  const initialVz = -Math.cos(spawnYaw) * initialSpeedMs;
+  const initialAtmos = computeAtmosphericGravity(
+    THEATERS[theaterId].latDeg,
+    groundY + agl + THEATERS[theaterId].baseElevationM,
+    initialVx,
+    initialVz,
+  );
   return {
     x: spawnX,
-    y: groundY + 420,
+    y: groundY + agl,
     z: spawnZ,
-    vx: 0,
+    vx: initialVx,
     vy: 0,
-    vz: -initialSpeedMs,
+    vz: initialVz,
     pitch: 0.02,
-    yaw: 0,
+    yaw: spawnYaw,
     roll: 0,
-    throttle: 0.72,
+    throttle: airframe.flightFamily === 'multirotor' ? 0.58 : 0.72,
     airspeedMs: initialSpeedMs,
     groundSpeedMs: initialSpeedMs,
     mach: initialSpeedMs / initialAtmos.speedOfSoundMs,
-    aglMeters: 420,
+    aglMeters: agl,
     aoaDeg: 1.5,
     gLoad: 1.0,
     stalling: false,
@@ -244,6 +272,9 @@ export function createInitialDroneState(
     fuelKg: airframe.maxFuelKg,
     maxFuelKg: airframe.maxFuelKg,
     solarChargeRateW: 0,
+    gearDeployed: scenario?.missionMode === 'precision_landing',
+    onGround: false,
+    conditions: { ...DEFAULT_COMPONENT_CONDITIONS },
   };
 }
 
@@ -323,6 +354,16 @@ export class SimWorld {
   public convoyDustCooldown = 0.32;
   public mission: MissionDirectorState = createInitialMissionState();
 
+  public conditions: ComponentConditionState = { ...DEFAULT_COMPONENT_CONDITIONS };
+  public gearDeployed = false;
+  public checkpoints: ScenarioCheckpoint[] = [];
+  public checkpointsCleared = 0;
+  public precisionLandingCompleted = false;
+  public readonly weaponEvents: WeaponGameplayEvent[] = [];
+  public readonly replayKeyframes: ReplayKeyframe[] = [];
+  private nextReplaySampleSec = 0;
+  private damageSmokeCooldown = 0.2;
+
   public gameOverTriggered = false;
   public hitstopTimer = 0;
   public trauma = 0;
@@ -342,6 +383,7 @@ export class SimWorld {
     ) as [GunFireMode, GunFireMode, GunFireMode, GunFireMode];
 
     this.config = {
+      missionMode: config.scenario?.missionMode ?? config.missionMode ?? 'combined_ops',
       ...config,
       loadout: {
         ...config.loadout,
@@ -357,7 +399,12 @@ export class SimWorld {
     this.currentSlotsKey = config.loadout.slots.join(',');
     this.slotFireModes = [...resolvedFireModes] as [GunFireMode, GunFireMode, GunFireMode, GunFireMode];
     this.lastSyncedInputFireModesKey = (config.loadout.slotFireModes ?? resolvedFireModes).join(',');
-    this.drone = createInitialDroneState(config.theaterId, config.loadout.airframeId, config.skillBonuses);
+    this.drone = createInitialDroneState(
+      config.theaterId,
+      config.loadout.airframeId,
+      config.skillBonuses,
+      config.scenario,
+    );
     this.resetSortie(config.theaterId);
     this.pendingEvents = [];
   }
@@ -368,6 +415,8 @@ export class SimWorld {
       theaterId: 'edwards',
       weatherId: 'clear',
       utcHours: 1.3,
+      missionMode: 'combined_ops',
+      scenario: null,
       loadout: {
         airframeId: 'bayraktar_tb2',
         propulsionId: 'turboprop_900',
@@ -403,6 +452,18 @@ export class SimWorld {
 
   private emit(ev: SimEvent): void {
     this.pendingEvents.push(ev);
+  }
+
+  private emitWeaponEvent(partial: Omit<WeaponGameplayEvent, 'tSec'>): void {
+    const ev: WeaponGameplayEvent = {
+      tSec: Number(this.clock.simTimeSec.toFixed(3)),
+      ...partial,
+    };
+    this.weaponEvents.push(ev);
+    if (this.weaponEvents.length > 240) {
+      this.weaponEvents.shift();
+    }
+    this.emit({ type: 'weapon_event', event: ev });
   }
 
   private drainEvents(): SimEvent[] {
@@ -462,13 +523,14 @@ export class SimWorld {
       targetTheater,
       this.config.loadout.airframeId,
       this.config.skillBonuses,
+      this.config.scenario,
     );
     const slots = this.config.loadout.slots;
     this.slotAmmo = [
-      WEAPONS[slots[0]].ammoPerSlot,
-      WEAPONS[slots[1]].ammoPerSlot,
-      WEAPONS[slots[2]].ammoPerSlot,
-      WEAPONS[slots[3]].ammoPerSlot,
+      slots[0] ? WEAPONS[slots[0]]?.ammoPerSlot ?? 0 : 0,
+      slots[1] ? WEAPONS[slots[1]]?.ammoPerSlot ?? 0 : 0,
+      slots[2] ? WEAPONS[slots[2]]?.ammoPerSlot ?? 0 : 0,
+      slots[3] ? WEAPONS[slots[3]]?.ammoPerSlot ?? 0 : 0,
     ];
     this.slotCooldowns = [0, 0, 0, 0];
     this.slotFireModes = slots.map((wId, idx) =>
@@ -504,7 +566,32 @@ export class SimWorld {
     this.aaaBurstCooldown = 1.6;
     this.warSmokeCooldown = 0.25;
     this.convoyDustCooldown = 0.32;
-    this.mission = createInitialMissionState();
+
+    const mode: MissionModeId =
+      this.config.scenario?.missionMode ?? this.config.missionMode ?? 'combined_ops';
+    this.mission = createInitialMissionState(mode);
+    if (this.config.scenario) {
+      this.mission.title = this.config.scenario.name;
+      this.mission.objective = this.config.scenario.description;
+    }
+
+    this.conditions = { ...DEFAULT_COMPONENT_CONDITIONS };
+    this.drone.conditions = this.conditions;
+    this.gearDeployed = mode === 'precision_landing';
+    this.drone.gearDeployed = this.gearDeployed;
+    this.checkpoints =
+      this.config.scenario && this.config.scenario.checkpoints.length > 0
+        ? this.config.scenario.checkpoints.map((c) => ({ ...c }))
+        : mode === 'time_trial'
+          ? TIME_TRIAL_CHECKPOINTS.map((c) => ({ ...c }))
+          : [];
+    this.checkpointsCleared = 0;
+    this.precisionLandingCompleted = false;
+    this.weaponEvents.length = 0;
+    this.replayKeyframes.length = 0;
+    this.nextReplaySampleSec = 0;
+    this.damageSmokeCooldown = 0.2;
+
     this.nextOrdnanceSeq = 1;
     this.currentAirframeId = this.config.loadout.airframeId;
     this.currentSlotsKey = slots.join(',');
@@ -514,7 +601,9 @@ export class SimWorld {
 
   public syncConfig(next: SimWorldConfig): { events: SimEvent[]; loadoutChanged: boolean } {
     const prevTheater = this.config.theaterId;
-    const nextSlotsKey = next.loadout.slots.join(',');
+    const prevMode = this.config.missionMode ?? 'combined_ops';
+    const prevScenarioId = this.config.scenario?.id ?? null;
+    const nextSlotsKey = next.loadout.slots.map((s) => s ?? 'empty').join(',');
     const nextInputFireModesKey = (next.loadout.slotFireModes ?? this.slotFireModes).join(',');
     const slotsChanged = nextSlotsKey !== this.currentSlotsKey;
     const inputFireModesChanged = nextInputFireModesKey !== this.lastSyncedInputFireModesKey;
@@ -526,7 +615,11 @@ export class SimWorld {
       this.lastSyncedInputFireModesKey = nextInputFireModesKey;
     }
 
+    const nextMode = next.scenario?.missionMode ?? next.missionMode ?? 'combined_ops';
+    const nextScenarioId = next.scenario?.id ?? null;
+
     this.config = {
+      missionMode: nextMode,
       ...next,
       loadout: {
         ...next.loadout,
@@ -537,7 +630,7 @@ export class SimWorld {
       skillBonuses: { ...next.skillBonuses },
     };
 
-    if (next.theaterId !== prevTheater) {
+    if (next.theaterId !== prevTheater || nextMode !== prevMode || nextScenarioId !== prevScenarioId) {
       this.resetSortie(next.theaterId);
     }
 
@@ -557,10 +650,10 @@ export class SimWorld {
         this.drone.fuelKg = af.maxFuelKg;
       }
       this.slotAmmo = [
-        WEAPONS[next.loadout.slots[0]].ammoPerSlot,
-        WEAPONS[next.loadout.slots[1]].ammoPerSlot,
-        WEAPONS[next.loadout.slots[2]].ammoPerSlot,
-        WEAPONS[next.loadout.slots[3]].ammoPerSlot,
+        next.loadout.slots[0] ? WEAPONS[next.loadout.slots[0]]?.ammoPerSlot ?? 0 : 0,
+        next.loadout.slots[1] ? WEAPONS[next.loadout.slots[1]]?.ammoPerSlot ?? 0 : 0,
+        next.loadout.slots[2] ? WEAPONS[next.loadout.slots[2]]?.ammoPerSlot ?? 0 : 0,
+        next.loadout.slots[3] ? WEAPONS[next.loadout.slots[3]]?.ammoPerSlot ?? 0 : 0,
       ];
       this.slotCooldowns = [0, 0, 0, 0];
     }
@@ -629,6 +722,11 @@ export class SimWorld {
       this.fireSuppressedUntilRelease = true;
       this.burstRemaining = 0;
       this.burstTimerSec = 0;
+      this.emitWeaponEvent({
+        type: 'slot_switched',
+        slotIndex: nextSlot,
+        weaponId: this.config.loadout.slots[nextSlot] ?? null,
+      });
     }
   }
 
@@ -650,6 +748,12 @@ export class SimWorld {
       this.burstRemaining = 0;
       this.burstTimerSec = 0;
     }
+    this.emitWeaponEvent({
+      type: 'fire_mode_changed',
+      slotIndex: idx,
+      weaponId: weaponId ?? null,
+      fireMode: resolved,
+    });
     return resolved;
   }
 
@@ -657,6 +761,55 @@ export class SimWorld {
     const weaponId = this.config.loadout.slots[this.activeSlot];
     const nextMode = cycleFireMode(weaponId, this.getActiveFireMode());
     return this.setSlotFireMode(this.activeSlot, nextMode);
+  }
+
+  public toggleGear(): { deployed: boolean; events: SimEvent[] } {
+    this.gearDeployed = !this.gearDeployed;
+    this.drone.gearDeployed = this.gearDeployed;
+    this.emit({ type: 'sound', kind: 'lock_chirp' });
+    this.emitAar(
+      'launch',
+      this.gearDeployed ? 'Landing Gear Extended' : 'Landing Gear Retracted',
+      this.gearDeployed ? 'Touchdown strut & drag profile active' : 'Clean aerodynamic cruise profile',
+    );
+    return { deployed: this.gearDeployed, events: this.drainEvents() };
+  }
+
+  public applyComponentDamage(component: keyof ComponentConditionState, amount: number, reason?: string): void {
+    const clamped = Math.max(0, Number.isFinite(amount) ? amount : 0);
+    if (clamped <= 0) return;
+    this.conditions[component] = Math.max(0, Math.round((this.conditions[component] - clamped) * 10) / 10);
+    this.drone.conditions = { ...this.conditions };
+    this.emitWeaponEvent({
+      type: 'component_damaged',
+      slotIndex: this.activeSlot,
+      weaponId: this.config.loadout.slots[this.activeSlot] ?? null,
+      damageDealt: clamped,
+      detail: `${component}:${reason ?? 'impact'}`,
+    });
+  }
+
+  public repairAllComponents(): SimEvent[] {
+    this.conditions = { ...DEFAULT_COMPONENT_CONDITIONS };
+    this.drone.conditions = { ...this.conditions };
+    this.drone.hp = this.drone.maxHp;
+    this.emit({ type: 'sound', kind: 'lock_chirp' });
+    this.emitAar('defense', 'Airframe Restored', 'All subsystems & structural integrity repaired to 100%');
+    return this.drainEvents();
+  }
+
+  public getLandingApproachMetrics(): { runwayDistM: number; glideSlopeErrorDeg: number } {
+    const dx = this.drone.x - MESA_RUNWAY_CENTER.x;
+    const dz = this.drone.z - MESA_RUNWAY_CENTER.z;
+    const runwayDistM = Math.round(Math.hypot(dx, dz));
+    const groundY = Math.max(
+      THEATERS[this.config.theaterId].waterLevelM,
+      groundHeightAt(this.config.theaterId, MESA_RUNWAY_CENTER.x, MESA_RUNWAY_CENTER.z),
+    );
+    const desiredSlopeRad = 0.085; // ~4.9 deg glideslope
+    const actualSlopeRad = Math.atan2(Math.max(0, this.drone.y - groundY), Math.max(25, runwayDistM));
+    const glideSlopeErrorDeg = Math.round(((actualSlopeRad - desiredSlopeRad) * 180) / Math.PI * 10) / 10;
+    return { runwayDistM, glideSlopeErrorDeg };
   }
 
   public adjustThrottleDirect(delta: number): void {
@@ -994,6 +1147,22 @@ export class SimWorld {
         targetZ: tgt.z,
       },
     });
+    if (spec.category === 'cannon' && (spec.rotaryBarrels ?? 0) > 1) {
+      this.emitWeaponEvent({
+        type: 'spin_up_started',
+        slotIndex: this.activeSlot,
+        weaponId,
+        fireMode: this.getActiveFireMode(),
+      });
+    }
+    this.emitWeaponEvent({
+      type: 'round_fired',
+      slotIndex: this.activeSlot,
+      weaponId,
+      fireMode: this.getActiveFireMode(),
+      targetId: tgt.id,
+    });
+
     if (spec.category !== 'cannon') {
       this.emitAar('ordnance', `${spec.natoCode} Released`, `${spec.name} → ${tgt.name ?? 'Boresight'}`);
     }
@@ -1082,7 +1251,8 @@ export class SimWorld {
       return { fired: false, events: [] };
     }
     const weaponId = this.config.loadout.slots[this.activeSlot];
-    const spec = WEAPONS[weaponId];
+    const spec = weaponId ? WEAPONS[weaponId] : undefined;
+    if (!weaponId || !spec) return { fired: false, events: [] };
     if (this.slotCooldowns[this.activeSlot] > 0) return { fired: false, events: [] };
     if (!this.config.sandbox.infiniteAmmo && this.slotAmmo[this.activeSlot] <= 0) {
       return { fired: false, events: [] };
@@ -1406,7 +1576,7 @@ export class SimWorld {
               name: lm.name,
               points: lm.points + 75,
               cepMeters: cep,
-              weaponId: this.config.loadout.slots[0],
+              weaponId: this.config.loadout.slots.find((s): s is WeaponId => Boolean(s)) ?? 'mam_l',
             },
           });
           this.emitAar(
@@ -1431,7 +1601,11 @@ export class SimWorld {
           this.emit({ type: 'sound', kind: 'hit_marker', isKill: true });
           this.emit({
             type: 'air_kill',
-            info: { victimName: ai.callsign, points: 300, weaponId: this.config.loadout.slots[0] },
+            info: {
+              victimName: ai.callsign,
+              points: 300,
+              weaponId: this.config.loadout.slots.find((s): s is WeaponId => Boolean(s)) ?? 'mam_l',
+            },
           });
           this.emitAar('air_kill', `Kamikaze Ram: ${ai.callsign}`, `Mid-air warhead detonation (+300 pts)`);
         }
@@ -1456,10 +1630,10 @@ export class SimWorld {
       this.syncAimStateToDrone();
       const slots = this.config.loadout.slots;
       this.slotAmmo = [
-        WEAPONS[slots[0]].ammoPerSlot,
-        WEAPONS[slots[1]].ammoPerSlot,
-        WEAPONS[slots[2]].ammoPerSlot,
-        WEAPONS[slots[3]].ammoPerSlot,
+        slots[0] ? WEAPONS[slots[0]]?.ammoPerSlot ?? 0 : 0,
+        slots[1] ? WEAPONS[slots[1]]?.ammoPerSlot ?? 0 : 0,
+        slots[2] ? WEAPONS[slots[2]]?.ammoPerSlot ?? 0 : 0,
+        slots[3] ? WEAPONS[slots[3]]?.ammoPerSlot ?? 0 : 0,
       ];
       this.slotCooldowns = [0, 0, 0, 0];
       this.emitAar('launch', `Squadron Unit Redeployed`, `${this.reserveDrones} drone units remaining in theater`);
@@ -1480,9 +1654,9 @@ export class SimWorld {
         this.clock.simTimeSec < this.playerDisruptedUntil &&
         (this.playerDisruptedKind === 'c2_hijack' || this.playerDisruptedKind === 'firmware_brick');
       const burstWId = this.config.loadout.slots[this.activeSlot];
-      const burstSpec = WEAPONS[burstWId];
+      const burstSpec = burstWId ? WEAPONS[burstWId] : undefined;
       const hasAmmo = this.config.sandbox.infiniteAmmo || this.slotAmmo[this.activeSlot] > 0;
-      if (c2Locked || burstSpec.category !== 'cannon' || !hasAmmo) {
+      if (c2Locked || !burstWId || !burstSpec || burstSpec.category !== 'cannon' || !hasAmmo) {
         this.burstRemaining = 0;
       } else {
         this.burstTimerSec -= dt;
@@ -1506,7 +1680,8 @@ export class SimWorld {
       this.fireSuppressedUntilRelease = false;
     } else if (!this.fireSuppressedUntilRelease) {
       const activeWId = this.config.loadout.slots[this.activeSlot];
-      if (WEAPONS[activeWId].category === 'cannon' && this.getActiveFireMode() === 'auto') {
+      const activeSpec = activeWId ? WEAPONS[activeWId] : undefined;
+      if (activeSpec?.category === 'cannon' && this.getActiveFireMode() === 'auto') {
         this.fireActiveOrdnance(true, remotePilots, true);
       }
     }
@@ -1669,7 +1844,9 @@ export class SimWorld {
 
     let ordnanceMassKg = 0;
     for (let i = 0; i < 4; i++) {
-      const w = WEAPONS[this.config.loadout.slots[i]];
+      const wId = this.config.loadout.slots[i];
+      const w = wId ? WEAPONS[wId] : undefined;
+      if (!w) continue;
       ordnanceMassKg +=
         w.category === 'cannon'
           ? (this.slotAmmo[i] > 0 ? w.massKg : 0) + this.slotAmmo[i] * 0.16
@@ -1679,6 +1856,8 @@ export class SimWorld {
     this.prevDroneYaw = this.drone.yaw;
     this.prevDronePitch = this.drone.pitch;
     this.prevDroneRoll = this.drone.roll;
+    this.drone.conditions = { ...this.conditions };
+    this.drone.gearDeployed = this.gearDeployed;
 
     this.drone = stepDroneFlight(
       this.drone,
@@ -1694,6 +1873,7 @@ export class SimWorld {
         flightModel: this.config.flightModel,
         skillBonuses: this.config.skillBonuses,
         kamikazeArmed: this.kamikazeArmed,
+        gearDeployed: this.gearDeployed,
         disableFuelDepletion: Boolean(this.config.disableFuelDepletion),
       },
       dt,
@@ -1706,6 +1886,63 @@ export class SimWorld {
     this.estYawRateRad += (instYawRate - this.estYawRateRad) * rateAlpha;
     this.estPitchRateRad += (instPitchRate - this.estPitchRateRad) * rateAlpha;
     this.estRollRateRad += (instRollRate - this.estRollRateRad) * rateAlpha;
+
+    // Damaged propulsion or structural frame emits trailing smoke plume
+    this.damageSmokeCooldown -= dt;
+    if ((this.conditions.propulsion < 60 || this.conditions.body < 55) && this.damageSmokeCooldown <= 0) {
+      this.damageSmokeCooldown = 0.14;
+      this.emit({
+        type: 'particle_burst',
+        x: this.drone.x,
+        y: this.drone.y,
+        z: this.drone.z,
+        count: 1,
+        speed: 4,
+        size: 1.4,
+        r: 0.25,
+        g: 0.25,
+        b: 0.28,
+        life: 0.9,
+      });
+    }
+
+    // Time Trial checkpoint progression & Precision Landing completion checks
+    if (this.checkpoints.length > 0 && this.checkpointsCleared < this.checkpoints.length) {
+      const nextCp = this.checkpoints[this.checkpointsCleared];
+      const cpGround = Math.max(theater.waterLevelM, groundHeightAt(theaterId, nextCp.x, nextCp.z));
+      const cpY = Math.max(cpGround + 16, nextCp.y);
+      const distToCp = Math.hypot(this.drone.x - nextCp.x, this.drone.y - cpY, this.drone.z - nextCp.z);
+      if (distToCp <= nextCp.radiusM) {
+        this.checkpointsCleared += 1;
+        this.score += 150;
+        this.combatHitCallout = `GATE ${this.checkpointsCleared}/${this.checkpoints.length} CLEARED +150`;
+        this.combatHitUntil = sortieTimeSec + 1.6;
+        this.emit({ type: 'sound', kind: 'recon_mark' });
+        this.emitAar(
+          'launch',
+          `Checkpoint Cleared: ${nextCp.label}`,
+          `${this.checkpointsCleared}/${this.checkpoints.length} gates completed (+150 pts)`,
+        );
+      }
+    }
+    if (
+      this.mission.mode === 'precision_landing' &&
+      !this.precisionLandingCompleted &&
+      this.drone.onGround &&
+      this.drone.groundSpeedMs < 18
+    ) {
+      const onMesaApron =
+        Math.abs(this.drone.x - MESA_RUNWAY_CENTER.x) <= MESA_RUNWAY_CENTER.halfWidthM * 2.2 &&
+        Math.abs(this.drone.z - MESA_RUNWAY_CENTER.z) <= MESA_RUNWAY_CENTER.halfLengthM * 1.4;
+      if (onMesaApron || AIRFRAMES[this.config.loadout.airframeId].flightFamily === 'multirotor') {
+        this.precisionLandingCompleted = true;
+        this.score += 400;
+        this.combatHitCallout = 'PRECISION TOUCHDOWN +400';
+        this.combatHitUntil = sortieTimeSec + 2.5;
+        this.emit({ type: 'sound', kind: 'recon_mark' });
+        this.emitAar('end', 'Safe Touchdown', 'Runway 36 landing stabilized under threshold sink rate (+400 pts)');
+      }
+    }
 
     // Wingtip G-vortex vapor trails during tight pulls
     this.wingVortexTimer -= dt;
@@ -2127,6 +2364,17 @@ export class SimWorld {
         if (dPlayer < hitRadius) {
           const dmg = spec.category === 'cannon' ? 6 : 22;
           this.drone.hp = Math.max(0, this.drone.hp - dmg);
+          // Apply realistic subsystem degradation across airframe components
+          const hitBuckets: (keyof ComponentConditionState)[] = [
+            'body',
+            'wingsRotor',
+            'propulsion',
+            'controls',
+            'sensors',
+          ];
+          const hitComponent = hitBuckets[Math.floor(this.rng.next() * hitBuckets.length)];
+          this.applyComponentDamage(hitComponent, spec.category === 'cannon' ? 9 : 24, spec.natoCode);
+          this.applyComponentDamage('body', spec.category === 'cannon' ? 5 : 16, 'hull');
           this.trauma = Math.min(1, this.trauma + (spec.category === 'cannon' ? 0.25 : 0.6));
           if (spec.category !== 'cannon') this.hitstopTimer = 0.04;
           this.emit({
@@ -2157,7 +2405,7 @@ export class SimWorld {
             this.emitAar(
               'damage',
               'Interceptor Impact',
-              `Hostile missile hit hull (${Math.round(this.drone.hp)}/${this.drone.maxHp} HP)`,
+              `Hostile missile hit ${hitComponent} (${Math.round(this.drone.hp)}/${this.drone.maxHp} HP)`,
             );
           }
           exploded = true;
@@ -2446,13 +2694,25 @@ export class SimWorld {
     // Victory / Defeat Check
     const aliveLandmarks = this.landmarks.filter((l) => l.hp > 0).length;
     const convoyAlive = this.landmarks.some((l) => l.type === 'convoy' && l.hp > 0);
+    const modeCompleted =
+      (this.mission.mode === 'time_trial' &&
+        this.checkpoints.length > 0 &&
+        this.checkpointsCleared >= this.checkpoints.length) ||
+      (this.mission.mode === 'precision_landing' && this.precisionLandingCompleted) ||
+      (this.mission.mode === 'recon_survey' &&
+        this.mission.markedTargetIds.length >= this.mission.requiredReconMarks);
+
+    const isCombinedOps = this.mission.mode === 'combined_ops';
     const transitionedPhase = evaluateMissionTransitions(this.mission, {
       simTimeSec: sortieTimeSec,
       droneZ: this.drone.z,
       cameraEoirMode: Boolean(input.cameraEoirMode),
       aliveLandmarksCount: aliveLandmarks,
       convoyAlive,
-      gameOverVictory: aliveLandmarks === 0 || this.redTickets <= 0,
+      gameOverVictory: isCombinedOps
+        ? aliveLandmarks === 0 || this.redTickets <= 0
+        : modeCompleted,
+      modeCompleted,
     });
     if (transitionedPhase && transitionedPhase !== 'resolution') {
       const pCopy = MISSION_PHASE_COPY[transitionedPhase];
@@ -2462,12 +2722,36 @@ export class SimWorld {
       this.emitAar('launch', `Mission Phase ${pCopy.phaseNumber}: ${pCopy.title}`, pCopy.objective);
     }
 
+    // Record deterministic replay keyframe every 0.25s (4 Hz, up to 1,200 keyframes)
+    if (sortieTimeSec >= this.nextReplaySampleSec && this.replayKeyframes.length < 1200) {
+      this.nextReplaySampleSec = sortieTimeSec + 0.25;
+      this.replayKeyframes.push({
+        tSec: Number(sortieTimeSec.toFixed(2)),
+        x: Math.round(this.drone.x * 10) / 10,
+        y: Math.round(this.drone.y * 10) / 10,
+        z: Math.round(this.drone.z * 10) / 10,
+        pitch: Math.round(this.drone.pitch * 1000) / 1000,
+        yaw: Math.round(this.drone.yaw * 1000) / 1000,
+        roll: Math.round(this.drone.roll * 1000) / 1000,
+        airspeedMs: Math.round(this.drone.airspeedMs * 10) / 10,
+        hp: Math.round(this.drone.hp),
+        score: this.score,
+        missionPhase: this.mission.phase,
+        gearDeployed: this.gearDeployed,
+        cameraEoirMode: Boolean(input.cameraEoirMode),
+      });
+    }
+
+    const victoryCondition = isCombinedOps
+      ? aliveLandmarks === 0 || this.redTickets <= 0
+      : modeCompleted;
+
     if (
       !this.gameOverTriggered &&
-      (this.drone.hp <= 0 || aliveLandmarks === 0 || this.redTickets <= 0 || this.blueTickets <= 0)
+      (this.drone.hp <= 0 || victoryCondition || (isCombinedOps && this.blueTickets <= 0))
     ) {
       this.gameOverTriggered = true;
-      const victory = aliveLandmarks === 0 || this.redTickets <= 0;
+      const victory = victoryCondition;
       if (victory) {
         evaluateMissionTransitions(this.mission, {
           simTimeSec: sortieTimeSec,
@@ -2476,11 +2760,13 @@ export class SimWorld {
           aliveLandmarksCount: 0,
           convoyAlive: false,
           gameOverVictory: true,
+          modeCompleted: true,
         });
       }
+      const modeTitle = MISSION_MODE_DESCRIPTIONS[this.mission.mode]?.label ?? 'Sortie';
       this.emitAar(
         'end',
-        victory ? 'Objectives Neutralized' : 'Squadron Depleted',
+        victory ? `${modeTitle}: Mission Complete` : 'Squadron Depleted',
         `Score ${this.score} · ${this.landmarks.length - aliveLandmarks}/${this.landmarks.length} targets · Tickets ${this.blueTickets}/${this.redTickets}`,
       );
       this.emit({
@@ -2576,10 +2862,25 @@ export class SimWorld {
   public predictActiveWeapon(remotePilots: RemotePilotState[]): {
     target: LockedTargetInfo;
     prediction: PredictedImpact;
-    weaponId: WeaponId;
+    weaponId: WeaponSlotId;
   } {
     const target = this.getLockedTargetPos(remotePilots);
     const weaponId = this.config.loadout.slots[this.activeSlot];
+    if (!weaponId || !WEAPONS[weaponId]) {
+      return {
+        target,
+        weaponId: null,
+        prediction: {
+          points: [],
+          impactX: target.x,
+          impactY: target.y,
+          impactZ: target.z,
+          flightTimeSec: 0,
+          apogeeM: this.drone.y,
+          maxMach: this.drone.mach,
+        },
+      };
+    }
     const prediction = predictOrdnanceTrajectory(
       this.drone,
       weaponId,

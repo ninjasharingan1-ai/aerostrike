@@ -58,6 +58,7 @@ interface FlightHudProps {
   onRequestPointerLock: () => void;
   onCycleTarget: () => void;
   onMarkReconTarget?: () => void;
+  onToggleGear?: () => void;
   reticleFrameRef?: React.MutableRefObject<HTMLDivElement | null>;
 }
 
@@ -90,6 +91,7 @@ export const FlightHud: React.FC<FlightHudProps> = ({
   onRequestPointerLock,
   onCycleTarget,
   onMarkReconTarget,
+  onToggleGear,
   reticleFrameRef,
 }) => {
   const airframe = AIRFRAMES[loadout.airframeId];
@@ -97,6 +99,19 @@ export const FlightHud: React.FC<FlightHudProps> = ({
   const hpRatio = Math.max(0, Math.min(1, hud.hp / Math.max(1, hud.maxHp)));
   const hullPips = 5;
   const filledPips = Math.ceil(hpRatio * hullPips);
+  const cbSafe = settings.gameplay.colorblindSafe;
+  const highContrast = settings.gameplay.highContrastReticle;
+  const noMotion = settings.gameplay.reducedMotion;
+
+  const damagedSystems = hud.conditions
+    ? ([
+        ['PROP', hud.conditions.propulsion],
+        ['WING', hud.conditions.wingsRotor],
+        ['CTRL', hud.conditions.controls],
+        ['SENS', hud.conditions.sensors],
+        ['GEAR', hud.conditions.landingGear],
+      ] as Array<[string, number]>).filter(([, v]) => v < 90)
+    : [];
 
   const metricUnits = settings.gameplay.hudUnits === 'knots_m';
   const speedVal = metricUnits ? hud.airspeedKnots : Math.round(hud.airspeedKnots * 1.852);
@@ -110,7 +125,10 @@ export const FlightHud: React.FC<FlightHudProps> = ({
     : `${hud.verticalSpeedMs >= 0 ? '+' : ''}${Math.round(hud.verticalSpeedMs * 196.85)}fpm`;
 
   return (
-    <div className="fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-4 md:p-5">
+    <div
+      dir={settings.gameplay.rtlUi ? 'rtl' : 'ltr'}
+      className={`fixed inset-0 z-10 pointer-events-none flex flex-col justify-between p-4 md:p-5 ${noMotion ? 'transition-none' : ''}`}
+    >
       {/* Low-HP subtle peripheral vignette */}
       {hpRatio < 0.35 && (
         <div
@@ -172,22 +190,31 @@ export const FlightHud: React.FC<FlightHudProps> = ({
           style={{ left: `${hud.mouseAimScreenX}%`, top: `${hud.mouseAimScreenY}%` }}
         >
           {hud.aimOnScreen ? (
-            <svg viewBox="-20 -20 40 40" className="w-10 h-10" style={{ opacity: hud.freeLooking ? 0.55 : 0.94 }}>
+            <svg viewBox="-20 -20 40 40" className="w-10 h-10" style={{ opacity: hud.freeLooking ? 0.55 : 0.96 }}>
+              {highContrast && (
+                <>
+                  <circle cx="0" cy="0" r="15" fill="none" stroke="#0f172a" strokeWidth="3.2" strokeOpacity="0.85" />
+                  <line x1="-19" y1="0" x2="-12" y2="0" stroke="#0f172a" strokeWidth="3.2" strokeOpacity="0.85" />
+                  <line x1="12" y1="0" x2="19" y2="0" stroke="#0f172a" strokeWidth="3.2" strokeOpacity="0.85" />
+                  <line x1="0" y1="-19" x2="0" y2="-12" stroke="#0f172a" strokeWidth="3.2" strokeOpacity="0.85" />
+                  <line x1="0" y1="12" x2="0" y2="19" stroke="#0f172a" strokeWidth="3.2" strokeOpacity="0.85" />
+                </>
+              )}
               <circle
                 cx="0"
                 cy="0"
                 r="15"
                 fill="none"
-                stroke={hud.kamikazeArmed ? '#fb7185' : hud.freeLooking ? '#fbbf24' : '#f8fafc'}
-                strokeWidth="1.4"
+                stroke={hud.kamikazeArmed ? (cbSafe ? '#f97316' : '#fb7185') : hud.freeLooking ? '#fbbf24' : '#f8fafc'}
+                strokeWidth="1.5"
                 strokeDasharray={hud.freeLooking ? '4 3' : undefined}
-                strokeOpacity="0.9"
+                strokeOpacity="0.95"
               />
-              <circle cx="0" cy="0" r="2.2" fill={hud.kamikazeArmed ? '#ef4444' : '#f59e0b'} />
-              <line x1="-19" y1="0" x2="-12" y2="0" stroke="#f8fafc" strokeWidth="1.4" />
-              <line x1="12" y1="0" x2="19" y2="0" stroke="#f8fafc" strokeWidth="1.4" />
-              <line x1="0" y1="-19" x2="0" y2="-12" stroke="#f8fafc" strokeWidth="1.4" />
-              <line x1="0" y1="12" x2="0" y2="19" stroke="#f8fafc" strokeWidth="1.4" />
+              <circle cx="0" cy="0" r="2.2" fill={hud.kamikazeArmed ? (cbSafe ? '#f97316' : '#ef4444') : '#f59e0b'} />
+              <line x1="-19" y1="0" x2="-12" y2="0" stroke="#f8fafc" strokeWidth="1.5" />
+              <line x1="12" y1="0" x2="19" y2="0" stroke="#f8fafc" strokeWidth="1.5" />
+              <line x1="0" y1="-19" x2="0" y2="-12" stroke="#f8fafc" strokeWidth="1.5" />
+              <line x1="0" y1="12" x2="0" y2="19" stroke="#f8fafc" strokeWidth="1.5" />
             </svg>
           ) : (
             <div className="flex flex-col items-center">
@@ -433,13 +460,40 @@ export const FlightHud: React.FC<FlightHudProps> = ({
               <span className="text-sky-300 font-bold tracking-wide uppercase truncate">
                 PHASE {hud.missionPhaseNumber}/5 · {hud.missionTitle}
               </span>
-              <span className="text-emerald-300 font-semibold shrink-0">
-                MARKS {hud.markedTargetIds.length}/{hud.requiredReconMarks}
-              </span>
+              {(hud.totalCheckpoints ?? 0) > 0 ? (
+                <span className="text-amber-300 font-semibold shrink-0">
+                  GATES {hud.checkpointsCleared ?? 0}/{hud.totalCheckpoints}
+                </span>
+              ) : (
+                <span className={`${cbSafe ? 'text-sky-300' : 'text-emerald-300'} font-semibold shrink-0`}>
+                  MARKS {hud.markedTargetIds.length}/{hud.requiredReconMarks}
+                </span>
+              )}
             </div>
             <div className="text-[11px] text-slate-300 leading-snug mt-0.5">
               {hud.missionObjective}
             </div>
+            {(hud.gearDeployed || hud.onGround || hud.missionMode === 'precision_landing') && (
+              <div className="mt-1 pt-1 border-t border-slate-800/80 flex items-center justify-between gap-2 text-[10px]">
+                <span className={hud.onGround ? 'text-sky-300 font-bold' : hud.gearDeployed ? 'text-amber-300 font-semibold' : 'text-slate-400'}>
+                  GEAR {hud.gearDeployed ? 'DOWN' : 'UP'} {hud.onGround ? '· ON RUNWAY' : ''}
+                </span>
+                {typeof hud.runwayDistM === 'number' && typeof hud.glideSlopeErrorDeg === 'number' && (
+                  <span className="text-slate-300">
+                    RWY {hud.runwayDistM}m · GS {hud.glideSlopeErrorDeg >= 0 ? '+' : ''}{hud.glideSlopeErrorDeg}°
+                  </span>
+                )}
+              </div>
+            )}
+            {damagedSystems.length > 0 && (
+              <div className="mt-1 pt-1 border-t border-slate-800/80 flex flex-wrap gap-1.5 text-[10px]">
+                {damagedSystems.map(([lbl, val]) => (
+                  <span key={lbl} className="px-1.5 py-0.5 rounded bg-rose-950/90 border border-rose-500/60 text-rose-200 font-bold">
+                    {lbl} {Math.round(val)}%
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
           {sandbox.enabled && (
             <div className="mt-1 text-[11px] font-mono-tabular text-cyan-400 font-semibold">
@@ -474,7 +528,7 @@ export const FlightHud: React.FC<FlightHudProps> = ({
               <span className="text-[11px] font-bold text-sky-400 w-9 text-right">{hud.blueTickets}</span>
               <div className="w-20 sm:w-28 h-2.5 bg-slate-900 rounded-xs overflow-hidden border border-slate-700/80 flex justify-end">
                 <div
-                  className="h-full bg-sky-500 transition-all duration-150"
+                  className={`h-full bg-sky-500 ${noMotion ? '' : 'transition-all duration-150'}`}
                   style={{ width: `${Math.max(0, Math.min(100, (hud.blueTickets / 1000) * 100))}%` }}
                 />
               </div>
@@ -485,11 +539,11 @@ export const FlightHud: React.FC<FlightHudProps> = ({
             <div className="flex items-center gap-1.5">
               <div className="w-20 sm:w-28 h-2.5 bg-slate-900 rounded-xs overflow-hidden border border-slate-700/80">
                 <div
-                  className="h-full bg-rose-500 transition-all duration-150"
+                  className={`h-full ${cbSafe ? 'bg-orange-500' : 'bg-rose-500'} ${noMotion ? '' : 'transition-all duration-150'}`}
                   style={{ width: `${Math.max(0, Math.min(100, (hud.redTickets / 1000) * 100))}%` }}
                 />
               </div>
-              <span className="text-[11px] font-bold text-rose-400 w-9">{hud.redTickets}</span>
+              <span className={`text-[11px] font-bold ${cbSafe ? 'text-orange-400' : 'text-rose-400'} w-9`}>{hud.redTickets}</span>
             </div>
           </div>
 
@@ -546,7 +600,7 @@ export const FlightHud: React.FC<FlightHudProps> = ({
               type="button"
               tabIndex={-1}
               aria-label="Open Topographical Geo-Map"
-              title="Topographical Geo-Map [G]"
+              title="Topographical Geo-Map [N]"
               onClick={(e) => {
                 e.currentTarget.blur();
                 onOpenGeoMap();
@@ -746,8 +800,12 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                   className={`h-2.5 w-3.5 rounded-xs ${
                     idx < filledPips
                       ? hpRatio > 0.35
-                        ? 'bg-emerald-400'
-                        : 'bg-rose-500'
+                        ? cbSafe
+                          ? 'bg-sky-400'
+                          : 'bg-emerald-400'
+                        : cbSafe
+                          ? 'bg-amber-500'
+                          : 'bg-rose-500'
                       : 'bg-slate-800 border border-slate-700'
                   }`}
                 />
@@ -759,19 +817,19 @@ export const FlightHud: React.FC<FlightHudProps> = ({
         {/* Right: 4-Slot Modular Ordnance & Countermeasure/Kamikaze/Fire Actions */}
         <div className="flex flex-wrap items-center justify-center xl:justify-end gap-1 pointer-events-auto">
           {loadout.slots.map((wId, idx) => {
-            const w = WEAPONS[wId];
+            const w = wId ? WEAPONS[wId] : undefined;
             const isSelected = hud.activeSlot === idx;
-            const ammo = sandbox.infiniteAmmo ? '∞' : hud.slotAmmo[idx];
+            const ammo = !w ? '0' : sandbox.infiniteAmmo ? '∞' : hud.slotAmmo[idx];
             const cd = hud.slotCooldowns[idx];
             const slotMode =
-              w.category === 'cannon'
+              w?.category === 'cannon'
                 ? isSelected
                   ? hud.activeFireMode
                   : loadout.slotFireModes?.[idx] ?? w.defaultFireMode ?? 'auto'
                 : null;
             return (
               <button
-                key={`${wId}-${idx}`}
+                key={`${wId ?? 'empty'}-${idx}`}
                 type="button"
                 tabIndex={-1}
                 onClick={(e) => {
@@ -786,12 +844,16 @@ export const FlightHud: React.FC<FlightHudProps> = ({
               >
                 <div className="flex items-center justify-between gap-2 text-[10px] font-mono-tabular">
                   <span className={isSelected ? 'text-amber-400 font-bold' : 'text-slate-400'}>
-                    [{idx + 1}] {w.natoCode}
+                    [{idx + 1}] {w ? w.natoCode : 'UNARMED'}
                   </span>
-                  <span className="font-bold text-white shrink-0">{cd > 0 ? `${cd.toFixed(1)}s` : `x${ammo}`}</span>
+                  <span className="font-bold text-white shrink-0">
+                    {!w ? '---' : cd > 0 ? `${cd.toFixed(1)}s` : `x${ammo}`}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-1 text-[11px] font-medium mt-0.5">
-                  <span className="truncate">{w.name.split(' ')[0]} {w.name.split(' ')[1] ?? ''}</span>
+                  <span className="truncate">
+                    {w ? `${w.name.split(' ')[0]} ${w.name.split(' ')[1] ?? ''}` : 'Empty Pylon'}
+                  </span>
                   {slotMode && (
                     <span className="text-[9px] font-mono-tabular font-bold text-amber-300 uppercase">
                       {slotMode}
@@ -802,22 +864,25 @@ export const FlightHud: React.FC<FlightHudProps> = ({
             );
           })}
 
-          {WEAPONS[loadout.slots[hud.activeSlot]]?.category === 'cannon' && (
-            <button
-              type="button"
-              tabIndex={-1}
-              data-testid="fire-mode-btn"
-              title="Cycle Gun Fire Mode [R]"
-              onClick={(e) => {
-                e.currentTarget.blur();
-                e.stopPropagation();
-                onCycleFireMode();
-              }}
-              className="px-2 py-2 rounded bg-[#090e16]/95 hover:bg-slate-800 border border-amber-500/60 text-amber-300 text-xs font-mono-tabular font-bold cursor-pointer whitespace-nowrap shrink-0"
-            >
-              [R] {hud.activeFireMode.toUpperCase()}
-            </button>
-          )}
+          {(() => {
+            const activeSlotId = loadout.slots[hud.activeSlot];
+            return activeSlotId && WEAPONS[activeSlotId]?.category === 'cannon' ? (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="fire-mode-btn"
+                title="Cycle Gun Fire Mode [R]"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  e.stopPropagation();
+                  onCycleFireMode();
+                }}
+                className="px-2 py-2 rounded bg-[#090e16]/95 hover:bg-slate-800 border border-amber-500/60 text-amber-300 text-xs font-mono-tabular font-bold cursor-pointer whitespace-nowrap shrink-0"
+              >
+                [R] {hud.activeFireMode.toUpperCase()}
+              </button>
+            ) : null;
+          })()}
 
           {hud.kamikazeCapable && (
             <button
@@ -836,6 +901,26 @@ export const FlightHud: React.FC<FlightHudProps> = ({
             >
               <Bomb className="w-3.5 h-3.5" />
               {hud.kamikazeArmed ? 'ARMED [B]' : 'Kamikaze [B]'}
+            </button>
+          )}
+
+          {onToggleGear && (
+            <button
+              type="button"
+              tabIndex={-1}
+              data-testid="gear-toggle-btn"
+              title="Toggle Landing Gear [G]"
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onToggleGear();
+              }}
+              className={`px-2 py-2 rounded border text-xs font-mono-tabular font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                hud.gearDeployed
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                  : 'bg-[#090e16]/95 hover:bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+            >
+              [G] {hud.gearDeployed ? 'GEAR DN' : 'GEAR UP'}
             </button>
           )}
 

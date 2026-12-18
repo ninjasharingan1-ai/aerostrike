@@ -32,7 +32,12 @@ const AUDIO_STEM_ENTRIES = Object.entries(STAGE_A_PATHS.audio) as [
   string,
 ][];
 
-const MAX_ACTIVE_VOICES = 28;
+const EXTRA_AUDIO_ENTRIES = Object.entries(STAGE_A_PATHS.extraAudio) as [
+  keyof typeof STAGE_A_PATHS.extraAudio,
+  string,
+][];
+
+const MAX_ACTIVE_VOICES = 32;
 const SPEED_OF_SOUND_MS = 343;
 
 export class TacticalAudioSynth {
@@ -49,6 +54,7 @@ export class TacticalAudioSynth {
   } | null = null;
 
   private readonly buffers = new Map<keyof typeof STAGE_A_PATHS.audio, AudioBuffer>();
+  private readonly extraBuffers = new Map<keyof typeof STAGE_A_PATHS.extraAudio, AudioBuffer>();
   private loadingStarted = false;
 
   // Fallback oscillator loop while WAV buffers are still fetching/decoding
@@ -60,12 +66,17 @@ export class TacticalAudioSynth {
   // Sample-based continuous loops
   private propNearSrc: AudioBufferSourceNode | null = null;
   private propFarSrc: AudioBufferSourceNode | null = null;
+  private jetSrc: AudioBufferSourceNode | null = null;
+  private hexSrc: AudioBufferSourceNode | null = null;
   private windSrc: AudioBufferSourceNode | null = null;
   private propNearGain: GainNode | null = null;
   private propFarGain: GainNode | null = null;
+  private jetGain: GainNode | null = null;
+  private hexGain: GainNode | null = null;
   private propFilter: BiquadFilterNode | null = null;
   private windGain: GainNode | null = null;
   private sampleLoopsStarted = false;
+  private extraLoopsStarted = false;
 
   private muted = false;
   private active = false;
@@ -74,6 +85,8 @@ export class TacticalAudioSynth {
   private listenerPos: [number, number, number] = [0, 0, 0];
   private listenerVel: [number, number, number] = [0, 0, 0];
   private duckUntilSec = 0;
+  private wasSupersonic = false;
+  private lastSonicBoomAt = -10;
   private lastSpatialEvent: AudioTelemetrySnapshot['lastSpatialEvent'] = null;
 
   public setMuted(muted: boolean) {
@@ -154,6 +167,32 @@ export class TacticalAudioSynth {
     explosions.connect(compressor);
     ambience.connect(compressor);
     ui.connect(compressor);
+
+    // Desert Canyon Slapback Echo Return (spatial depth for cannons & explosions)
+    const canyonDelay = ctx.createDelay(0.5);
+    canyonDelay.delayTime.value = 0.088;
+    const canyonFilter = ctx.createBiquadFilter();
+    canyonFilter.type = 'lowpass';
+    canyonFilter.frequency.value = 1450;
+    const canyonFeedback = ctx.createGain();
+    canyonFeedback.gain.value = 0.24;
+    const canyonReturn = ctx.createGain();
+    canyonReturn.gain.value = 0.34;
+    const weaponsSend = ctx.createGain();
+    weaponsSend.gain.value = 0.24;
+    const explosionsSend = ctx.createGain();
+    explosionsSend.gain.value = 0.42;
+
+    weapons.connect(weaponsSend);
+    explosions.connect(explosionsSend);
+    weaponsSend.connect(canyonDelay);
+    explosionsSend.connect(canyonDelay);
+    canyonDelay.connect(canyonFilter);
+    canyonFilter.connect(canyonFeedback);
+    canyonFeedback.connect(canyonDelay);
+    canyonFilter.connect(canyonReturn);
+    canyonReturn.connect(compressor);
+
     compressor.connect(masterGain);
     masterGain.connect(ctx.destination);
 
@@ -211,10 +250,62 @@ export class TacticalAudioSynth {
           // Graceful resilience if browser context blocks decode before user interaction
         });
     }
+
+    for (const [key, url] of EXTRA_AUDIO_ENTRIES) {
+      fetch(url)
+        .then((res) => (res.ok ? res.arrayBuffer() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((arr) => ctx.decodeAudioData(arr))
+        .then((decoded) => {
+          if (!this.ctx) return;
+          this.extraBuffers.set(key, decoded);
+          if (
+            !this.extraLoopsStarted &&
+            this.extraBuffers.has('jetAfterburnerLoop') &&
+            this.extraBuffers.has('hexRotorLoop') &&
+            this.propFilter
+          ) {
+            this.startExtraPropulsionLoops();
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   public warmUp(): void {
     this.ensureContext();
+  }
+
+  private startExtraPropulsionLoops() {
+    if (!this.ctx || !this.propFilter || this.extraLoopsStarted) return;
+    const jetBuf = this.extraBuffers.get('jetAfterburnerLoop');
+    const hexBuf = this.extraBuffers.get('hexRotorLoop');
+    if (!jetBuf || !hexBuf) return;
+
+    this.extraLoopsStarted = true;
+    const ctx = this.ctx;
+
+    const jetGain = ctx.createGain();
+    jetGain.gain.value = 0;
+    jetGain.connect(this.propFilter);
+    const jetSrc = ctx.createBufferSource();
+    jetSrc.buffer = jetBuf;
+    jetSrc.loop = true;
+    jetSrc.connect(jetGain);
+    jetSrc.start();
+
+    const hexGain = ctx.createGain();
+    hexGain.gain.value = 0;
+    hexGain.connect(this.propFilter);
+    const hexSrc = ctx.createBufferSource();
+    hexSrc.buffer = hexBuf;
+    hexSrc.loop = true;
+    hexSrc.connect(hexGain);
+    hexSrc.start();
+
+    this.jetGain = jetGain;
+    this.jetSrc = jetSrc;
+    this.hexGain = hexGain;
+    this.hexSrc = hexSrc;
   }
 
   private startSampleLoops() {
@@ -269,6 +360,10 @@ export class TacticalAudioSynth {
     this.propFarSrc = farSrc;
     this.windGain = windGain;
     this.windSrc = windSrc;
+
+    if (this.extraBuffers.has('jetAfterburnerLoop') && this.extraBuffers.has('hexRotorLoop')) {
+      this.startExtraPropulsionLoops();
+    }
 
     if (this.fallbackGain) {
       this.fallbackGain.gain.setTargetAtTime(0, ctx.currentTime, 0.08);
@@ -336,29 +431,60 @@ export class TacticalAudioSynth {
       this.propFilter &&
       this.windGain
     ) {
-      let typePitch = 1.0;
-      if (propulsionType === 'Piston Pusher') typePitch = 0.88;
-      else if (propulsionType === 'Heavy Hexacopter') typePitch = 1.18;
-      else if (propulsionType === 'Turbofan' || propulsionType === 'Ramjet Booster') typePitch = 1.32;
+      const isJetFamily = propulsionType === 'Turbofan' || propulsionType === 'Ramjet Booster';
+      const isHexFamily = propulsionType === 'Heavy Hexacopter';
 
-      const playback = Math.max(0.62, Math.min(1.65, (0.78 + throttle * 0.44 + mach * 0.25) * typePitch));
+      // Supersonic Mach 0.98 shockwave crack/boom edge trigger
+      if (mach >= 0.98 && !this.wasSupersonic && now - this.lastSonicBoomAt > 3.5) {
+        this.wasSupersonic = true;
+        this.lastSonicBoomAt = now;
+        this.playSonicBoom();
+      } else if (mach < 0.92) {
+        this.wasSupersonic = false;
+      }
+
+      let typePitch = 1.0;
+      let filterBase = 2100 + throttle * 1900;
+      if (propulsionType === 'Piston Pusher') {
+        typePitch = 0.86;
+        filterBase = 1380 + throttle * 1350;
+      } else if (isHexFamily) {
+        typePitch = 1.08;
+        filterBase = 1550 + throttle * 1450;
+      } else if (isJetFamily) {
+        typePitch = 1.15;
+        filterBase = 3200 + throttle * 2600;
+      }
+
+      const playback = Math.max(0.62, Math.min(1.75, (0.78 + throttle * 0.44 + mach * 0.25) * typePitch));
       this.propNearSrc.playbackRate.setTargetAtTime(playback, now, 0.08);
       this.propFarSrc.playbackRate.setTargetAtTime(playback * 0.995, now, 0.08);
 
-      const nearMix = isInterior ? 0.1 : isFarCam ? 0.18 : 0.3 + throttle * 0.22;
-      const farMix = isInterior ? 0.22 : isFarCam ? 0.34 : 0.14 + throttle * 0.1;
+      const propActiveMix = (isJetFamily || isHexFamily) && this.extraLoopsStarted ? 0.04 : 1.0;
+      const nearMix = (isInterior ? 0.1 : isFarCam ? 0.18 : 0.3 + throttle * 0.22) * propActiveMix;
+      const farMix = (isInterior ? 0.22 : isFarCam ? 0.34 : 0.14 + throttle * 0.1) * propActiveMix;
       this.propNearGain.gain.setTargetAtTime(nearMix, now, 0.08);
       this.propFarGain.gain.setTargetAtTime(farMix, now, 0.08);
+
+      if (this.extraLoopsStarted && this.jetSrc && this.jetGain && this.hexSrc && this.hexGain) {
+        this.jetSrc.playbackRate.setTargetAtTime(0.75 + throttle * 0.48 + mach * 0.3, now, 0.08);
+        this.hexSrc.playbackRate.setTargetAtTime(0.84 + throttle * 0.4, now, 0.08);
+        const jetMix = isJetFamily ? (isInterior ? 0.18 : 0.32 + throttle * 0.42 + (throttle > 0.98 ? 0.14 : 0)) : 0;
+        const hexMix = isHexFamily ? (isInterior ? 0.16 : 0.34 + throttle * 0.34) : 0;
+        this.jetGain.gain.setTargetAtTime(jetMix, now, 0.08);
+        this.hexGain.gain.setTargetAtTime(hexMix, now, 0.08);
+      }
+
       this.propFilter.frequency.setTargetAtTime(
-        isInterior ? 620 : isFarCam ? 1350 : 1850 + throttle * 1600,
+        isInterior ? 680 : isFarCam ? 1550 : filterBase,
         now,
         0.08,
       );
 
-      const windLvl = Math.min(0.45, 0.12 + windSpeedMs * 0.008 + mach * 0.28);
+      const windLvl = Math.min(0.52, (isJetFamily ? 0.18 : 0.12) + windSpeedMs * 0.008 + mach * 0.3);
       this.windGain.gain.setTargetAtTime(windLvl, now, 0.12);
       if (this.windSrc) {
-        this.windSrc.playbackRate.setTargetAtTime(0.92 + Math.min(0.4, mach * 0.65), now, 0.12);
+        this.windSrc.playbackRate.setTargetAtTime(0.92 + Math.min(0.45, mach * 0.65), now, 0.12);
       }
       if (this.fallbackGain) {
         this.fallbackGain.gain.setTargetAtTime(0, now, 0.06);
@@ -397,17 +523,16 @@ export class TacticalAudioSynth {
     return { rate: baseRate * doppler, dist };
   }
 
-  private playBufferStem(
-    stemKey: keyof typeof STAGE_A_PATHS.audio,
+  private playAudioBuffer(
+    buffer: AudioBuffer | undefined,
     bus: GainNode,
     gainLevel: number,
     coords?: SpatialAudioCoords,
     pitchJitter = 0.04,
-    kindLabel = String(stemKey),
+    kindLabel = 'fx',
     rateScale = 1.0,
   ): boolean {
     const ctx = this.ctx;
-    const buffer = this.buffers.get(stemKey);
     if (!ctx || !buffer || this.activeVoiceCount >= MAX_ACTIVE_VOICES) {
       return false;
     }
@@ -465,6 +590,30 @@ export class TacticalAudioSynth {
     };
     src.start(now);
     return true;
+  }
+
+  private playBufferStem(
+    stemKey: keyof typeof STAGE_A_PATHS.audio,
+    bus: GainNode,
+    gainLevel: number,
+    coords?: SpatialAudioCoords,
+    pitchJitter = 0.04,
+    kindLabel = String(stemKey),
+    rateScale = 1.0,
+  ): boolean {
+    return this.playAudioBuffer(this.buffers.get(stemKey), bus, gainLevel, coords, pitchJitter, kindLabel, rateScale);
+  }
+
+  private playExtraStem(
+    stemKey: keyof typeof STAGE_A_PATHS.extraAudio,
+    bus: GainNode,
+    gainLevel: number,
+    coords?: SpatialAudioCoords,
+    pitchJitter = 0.02,
+    kindLabel = String(stemKey),
+    rateScale = 1.0,
+  ): boolean {
+    return this.playAudioBuffer(this.extraBuffers.get(stemKey), bus, gainLevel, coords, pitchJitter, kindLabel, rateScale);
   }
 
   public playMissileLaunch(heavy = false, coords?: SpatialAudioCoords) {
@@ -763,10 +912,27 @@ export class TacticalAudioSynth {
     osc.stop(now + 0.13);
   }
 
+  public playSonicBoom(coords?: SpatialAudioCoords) {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!ctx || !this.buses) return;
+    this.duckUntilSec = Math.max(this.duckUntilSec, ctx.currentTime + 0.35);
+    this.playExtraStem('sonicBoom', this.buses.explosions, 0.88, coords, 0.03, 'sonic_boom');
+  }
+
+  public playGearToggle() {
+    if (this.muted) return;
+    const ctx = this.ensureContext();
+    if (!ctx || !this.buses) return;
+    if (this.playExtraStem('gearHydraulic', this.buses.ui, 0.68, undefined, 0.02, 'gear_hydraulic')) return;
+    this.playLockChirp();
+  }
+
   public playReconMark() {
     if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.buses) return;
+    if (this.playExtraStem('reconPing', this.buses.ui, 0.72, undefined, 0.01, 'recon_ping')) return;
     const now = ctx.currentTime;
     [980, 1460].forEach((freq, idx) => {
       const osc = ctx.createOscillator();
@@ -829,6 +995,7 @@ export class TacticalAudioSynth {
     if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.buses) return;
+    if (this.playExtraStem('cyberFx', this.buses.ui, 0.65, undefined, 0.02, 'cyber_inject')) return;
     const now = ctx.currentTime;
     [780, 1140, 1560].forEach((f, idx) => {
       const osc = ctx.createOscillator();
@@ -849,6 +1016,7 @@ export class TacticalAudioSynth {
     if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.buses) return;
+    if (this.playExtraStem('cyberFx', this.buses.ui, 0.68, undefined, 0.01, 'cyber_purge', 1.24)) return;
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
@@ -867,6 +1035,7 @@ export class TacticalAudioSynth {
     if (this.muted) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.buses) return;
+    if (this.playBufferStem('rwrChirp', this.buses.ui, 0.72, undefined, 0.01, 'kamikaze_siren', 1.22)) return;
     const now = ctx.currentTime;
     for (let i = 0; i < 3; i++) {
       const osc = ctx.createOscillator();
@@ -903,13 +1072,17 @@ export class TacticalAudioSynth {
       this.fallbackSubOsc?.stop();
       this.propNearSrc?.stop();
       this.propFarSrc?.stop();
+      this.jetSrc?.stop();
+      this.hexSrc?.stop();
       this.windSrc?.stop();
       this.ctx?.close();
     } catch {
       // Ignore Web Audio cleanup errors on teardown
     }
     this.buffers.clear();
+    this.extraBuffers.clear();
     this.sampleLoopsStarted = false;
+    this.extraLoopsStarted = false;
     this.loadingStarted = false;
     this.ctx = null;
     this.compressor = null;

@@ -6,6 +6,7 @@ import {
   GunSubcategory,
   LoadoutConfig,
   WeaponId,
+  WeaponSlotId,
 } from './types';
 
 export interface GunSubcategoryMeta {
@@ -49,6 +50,8 @@ export const GUN_SUBCATEGORIES: Record<GunSubcategory, GunSubcategoryMeta> = {
 
 export interface CompatibilityResult {
   compatible: boolean;
+  gameplayCompatible: boolean;
+  historicallyDocumented: boolean;
   verified: boolean;
   sandboxOverrideUsed: boolean;
   reason: string | null;
@@ -64,14 +67,27 @@ const AIRFRAME_CLASS_LABELS: Record<AirframeClass, string> = {
 
 export function checkWeaponCompatibility(
   airframeId: AirframeId,
-  weaponId: WeaponId,
+  weaponId: WeaponSlotId,
   sandboxEnabled = false,
 ): CompatibilityResult {
+  if (!weaponId) {
+    return {
+      compatible: false,
+      gameplayCompatible: false,
+      historicallyDocumented: false,
+      verified: false,
+      sandboxOverrideUsed: false,
+      reason: 'Empty / unarmed pylon slot.',
+    };
+  }
+
   const airframe = AIRFRAMES[airframeId];
   const weapon = WEAPONS[weaponId];
   if (!airframe || !weapon) {
     return {
       compatible: false,
+      gameplayCompatible: false,
+      historicallyDocumented: false,
       verified: false,
       sandboxOverrideUsed: false,
       reason: 'Unknown airframe or weapon.',
@@ -86,13 +102,20 @@ export function checkWeaponCompatibility(
     weapon.category === 'cannon' ? weapon.massKg + weapon.ammoPerSlot * 0.08 : weapon.massKg;
   const massAllowed = slotMass <= airframe.maxPylonPayloadKg;
 
-  const isVerified = classAllowed && massAllowed;
-  if (isVerified) {
+  const gameplayCompatible = classAllowed && massAllowed;
+  // Historical documentation is strictly per-airframe evidence, never inferred from class/mass alone.
+  const historicallyDocumented = Boolean(weapon.verifiedAirframeIds?.includes(airframeId));
+
+  if (gameplayCompatible) {
     return {
       compatible: true,
-      verified: true,
+      gameplayCompatible: true,
+      historicallyDocumented,
+      verified: historicallyDocumented,
       sandboxOverrideUsed: false,
-      reason: null,
+      reason: historicallyDocumented
+        ? null
+        : 'Gameplay-compatible loadout (unverified / no real-world airframe documentation claimed).',
     };
   }
 
@@ -107,6 +130,8 @@ export function checkWeaponCompatibility(
   if (sandboxEnabled) {
     return {
       compatible: true,
+      gameplayCompatible: false,
+      historicallyDocumented: false,
       verified: false,
       sandboxOverrideUsed: true,
       reason,
@@ -115,34 +140,39 @@ export function checkWeaponCompatibility(
 
   return {
     compatible: false,
+    gameplayCompatible: false,
+    historicallyDocumented: false,
     verified: false,
     sandboxOverrideUsed: false,
     reason,
   };
 }
 
-export function getAllowedFireModes(weaponId: WeaponId): GunFireMode[] {
+export function getAllowedFireModes(weaponId: WeaponSlotId): GunFireMode[] {
+  if (!weaponId) return ['single'];
   const w = WEAPONS[weaponId];
   if (!w || w.category !== 'cannon') return ['single'];
   return w.fireModes && w.fireModes.length > 0 ? w.fireModes : ['auto'];
 }
 
-export function getDefaultFireMode(weaponId: WeaponId): GunFireMode {
+export function getDefaultFireMode(weaponId: WeaponSlotId): GunFireMode {
+  if (!weaponId) return 'single';
   const w = WEAPONS[weaponId];
   if (!w || w.category !== 'cannon') return 'single';
   return w.defaultFireMode ?? getAllowedFireModes(weaponId)[0] ?? 'auto';
 }
 
 export function resolveSlotFireMode(
-  weaponId: WeaponId,
+  weaponId: WeaponSlotId,
   requested?: GunFireMode,
 ): GunFireMode {
+  if (!weaponId) return 'single';
   const allowed = getAllowedFireModes(weaponId);
   if (requested && allowed.includes(requested)) return requested;
   return getDefaultFireMode(weaponId);
 }
 
-export function cycleFireMode(weaponId: WeaponId, current: GunFireMode): GunFireMode {
+export function cycleFireMode(weaponId: WeaponSlotId, current: GunFireMode): GunFireMode {
   const allowed = getAllowedFireModes(weaponId);
   if (allowed.length <= 1) return allowed[0] ?? 'single';
   const idx = allowed.indexOf(current);
@@ -152,15 +182,49 @@ export function cycleFireMode(weaponId: WeaponId, current: GunFireMode): GunFire
 export function normalizeLoadoutConfig(
   raw: LoadoutConfig,
   sandboxEnabled = false,
+  allowedCatalog?: WeaponId[],
 ): LoadoutConfig {
   const airframeId = AIRFRAMES[raw.airframeId] ? raw.airframeId : 'bayraktar_tb2';
-  const safeSlots = raw.slots.map((wId, idx) => {
-    const candidate = WEAPONS[wId] ? wId : idx === 3 ? 'fire_storm_250' : 'mam_l';
-    if (checkWeaponCompatibility(airframeId, candidate, sandboxEnabled).compatible) {
-      return candidate;
+  const catalog = allowedCatalog ?? (Object.keys(WEAPONS) as WeaponId[]);
+  const allowedSet = allowedCatalog ? new Set<WeaponId>(allowedCatalog) : null;
+
+  const pickSafeFallback = (slotIdx: number): WeaponSlotId => {
+    const preferredOrder: WeaponId[] =
+      slotIdx === 3
+        ? [
+            'fire_storm_250',
+            ...catalog.filter((id) => WEAPONS[id]?.category === 'cannon' && id !== 'fire_storm_250'),
+            'mam_l',
+            ...catalog,
+          ]
+        : ['mam_l', ...catalog];
+
+    const seen = new Set<WeaponId>();
+    for (const candidate of preferredOrder) {
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      if (allowedSet && !allowedSet.has(candidate)) continue;
+      if (checkWeaponCompatibility(airframeId, candidate, sandboxEnabled).compatible) {
+        return candidate;
+      }
     }
-    return idx === 3 ? 'fire_storm_250' : 'mam_l';
-  }) as [WeaponId, WeaponId, WeaponId, WeaponId];
+    // Explicitly unarmed if no compatible variant exists; never fabricate an incompatible weapon.
+    return null;
+  };
+
+  const safeSlots = raw.slots.map((wId, idx) => {
+    if (wId === null) {
+      return null;
+    }
+    if (
+      WEAPONS[wId] &&
+      (!allowedSet || allowedSet.has(wId)) &&
+      checkWeaponCompatibility(airframeId, wId, sandboxEnabled).compatible
+    ) {
+      return wId;
+    }
+    return pickSafeFallback(idx);
+  }) as [WeaponSlotId, WeaponSlotId, WeaponSlotId, WeaponSlotId];
 
   const slotFireModes = safeSlots.map((wId, idx) =>
     resolveSlotFireMode(wId, raw.slotFireModes?.[idx]),

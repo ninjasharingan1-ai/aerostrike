@@ -8,6 +8,9 @@ export interface MouseAimInputConfig {
   aimSensitivity: number;
   freeLookSensitivity: number;
   invertY: boolean;
+  invertX?: boolean;
+  deadzonePx?: number;
+  responseCurve?: number;
   aimSmoothing: number; // 0 .. 1
 }
 
@@ -60,7 +63,8 @@ export function createMouseInputState(): MouseInputState {
 
 /**
  * Single sensitivity mapping stage: converts pixel deltas to angular radians.
- * Sensitivity is applied ONCE here and nowhere else downstream.
+ * Applies optional deadzone, response curve exponent, and invert flags ONCE here.
+ * Zero pixel delta always yields strictly zero angular delta.
  */
 export function convertMouseDeltaPxToRadians(
   deltaPxX: number,
@@ -68,13 +72,37 @@ export function convertMouseDeltaPxToRadians(
   sensitivity: number,
   radPerPx: number,
   invertY: boolean,
+  options?: { deadzonePx?: number; responseCurve?: number; invertX?: boolean },
 ): { deltaYawRad: number; deltaPitchRad: number } {
   const safeSens = Number.isFinite(sensitivity) ? Math.max(0.1, Math.min(4.0, sensitivity)) : 1.0;
-  // Moving mouse right (+X) decreases yaw (rightward turn in Three.js -Z forward convention)
-  const deltaYawRad = -deltaPxX * radPerPx * safeSens || 0;
+  const deadzone = Math.max(0, Math.min(12, options?.deadzonePx ?? 0));
+  const curve = Math.max(1.0, Math.min(2.2, options?.responseCurve ?? 1.0));
+
+  const mag = Math.hypot(deltaPxX, deltaPxY);
+  if (mag === 0 || mag <= deadzone) {
+    return { deltaYawRad: 0, deltaPitchRad: 0 };
+  }
+
+  let effX = deltaPxX;
+  let effY = deltaPxY;
+  if (deadzone > 0) {
+    const scale = (mag - deadzone) / mag;
+    effX *= scale;
+    effY *= scale;
+  }
+  if (curve > 1.001) {
+    const norm = Math.min(2.5, Math.hypot(effX, effY) / 48);
+    const curveGain = norm > 0 ? Math.pow(norm, curve - 1) : 1;
+    effX *= Math.max(0.35, Math.min(2.2, curveGain));
+    effY *= Math.max(0.35, Math.min(2.2, curveGain));
+  }
+
+  const xSign = options?.invertX ? 1 : -1;
+  // Moving mouse right (+X) decreases yaw (rightward turn in Three.js -Z forward convention) unless invertX
+  const deltaYawRad = effX * radPerPx * safeSens * xSign || 0;
   // Moving mouse up on screen (clientY decreases -> -Y) increases pitch (+Y up) unless invertY
   const ySign = invertY ? 1 : -1;
-  const deltaPitchRad = deltaPxY * radPerPx * safeSens * ySign || 0;
+  const deltaPitchRad = effY * radPerPx * safeSens * ySign || 0;
   return { deltaYawRad, deltaPitchRad };
 }
 
@@ -204,6 +232,11 @@ export function consumeMouseFrameInput(
     config.aimSensitivity,
     BASE_AIM_RAD_PER_PX,
     config.invertY,
+    {
+      deadzonePx: config.deadzonePx,
+      responseCurve: config.responseCurve,
+      invertX: config.invertX,
+    },
   );
   const freeLookRad = convertMouseDeltaPxToRadians(
     state.accumFreeLookPxX,

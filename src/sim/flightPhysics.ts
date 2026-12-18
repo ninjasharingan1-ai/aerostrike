@@ -9,6 +9,7 @@ import { groundHeightAt, THEATERS } from './geoTheaters';
 import { computeAtmosphericGravity, computeSolarState } from './solarGravity';
 import {
   ActiveOrdnanceState,
+  ComponentConditionState,
   DroneFlightState,
   LoadoutConfig,
   PilotSkillBonuses,
@@ -19,6 +20,16 @@ import {
   WeaponId,
   WeatherId,
 } from './types';
+import type { FlightModelMode } from './settings';
+
+export const DEFAULT_COMPONENT_CONDITIONS: ComponentConditionState = {
+  body: 100,
+  wingsRotor: 100,
+  propulsion: 100,
+  controls: 100,
+  sensors: 100,
+  landingGear: 100,
+};
 
 export interface FlightControlInput {
   pitchInput: number; // -1 (nose down) .. +1 (nose up)
@@ -35,9 +46,10 @@ export interface FlightStepContext {
   sandbox: SandboxConfig;
   ordnanceMassKg: number;
   elapsedTimeSec: number;
-  flightModel?: 'arcade' | 'realistic';
+  flightModel?: FlightModelMode;
   skillBonuses?: PilotSkillBonuses;
   kamikazeArmed?: boolean;
+  gearDeployed?: boolean;
   disableFuelDepletion?: boolean;
 }
 
@@ -60,7 +72,9 @@ export function computeKamikazeImpactPayload(
   const af = AIRFRAMES[airframeId];
   let extraWarheadKg = 0;
   for (let i = 0; i < 4; i++) {
-    const w = WEAPONS[slots[i]];
+    const wId = slots[i];
+    const w = wId ? WEAPONS[wId] : undefined;
+    if (!w) continue;
     const count = Math.max(0, slotAmmo[i] ?? 0);
     extraWarheadKg += w.warheadKg * count * 0.28;
   }
@@ -283,7 +297,16 @@ export function stepDroneFlight(
   const sensor = SENSOR_MODULES[ctx.loadout.sensorId];
   const weather = WEATHERS[ctx.weatherId];
   const theater = THEATERS[ctx.theaterId];
-  const isArcade = (ctx.flightModel ?? 'arcade') === 'arcade';
+  const flightModel: FlightModelMode = ctx.flightModel ?? 'arcade';
+  const isArcade = flightModel === 'arcade';
+  const isSimulator = flightModel === 'simulator';
+  const family = airframe.flightFamily;
+
+  const cond: ComponentConditionState = state.conditions ?? DEFAULT_COMPONENT_CONDITIONS;
+  const propulsionHealth = 0.25 + 0.75 * (Math.max(0, Math.min(100, cond.propulsion)) / 100);
+  const wingHealth = 0.45 + 0.55 * (Math.max(0, Math.min(100, cond.wingsRotor)) / 100);
+  const controlHealth = 0.35 + 0.65 * (Math.max(0, Math.min(100, cond.controls)) / 100);
+  const gearDeployed = Boolean(ctx.gearDeployed ?? state.gearDeployed);
 
   const simDt = Math.min(0.05, Math.max(0.001, dt)) * ctx.sandbox.timeScale;
 
@@ -291,7 +314,8 @@ export function stepDroneFlight(
   let { x, y, z, vx, vy, vz, pitch, yaw, roll, throttle, fuelKg, hp } = state;
 
   const maxThrottle = isArcade ? 1.1 : 1.05;
-  throttle = Math.max(0.05, Math.min(maxThrottle, throttle + input.throttleDelta * 0.78 * simDt));
+  const minThrottle = family === 'multirotor' ? 0.12 : 0.05;
+  throttle = Math.max(minThrottle, Math.min(maxThrottle, throttle + input.throttleDelta * 0.78 * simDt));
 
   // Solar + Gravitational environment at current position
   const solar = computeSolarState(theater.latDeg, theater.lonDeg, ctx.utcHours, 172, weather.cloudCover);
@@ -315,187 +339,302 @@ export function stepDroneFlight(
   const windVz = -Math.cos(windRad) * (weather.windSpeedMs + gust);
   const windVy = solar.thermalUpdraftMs + weather.turbulenceIntensity * 3.2 * Math.sin(ctx.elapsedTimeSec * 3.3);
 
-  // Control surface authority scales smoothly with dynamic pressure
   const vRelX = vx - windVx;
   const vRelY = vy - windVy;
   const vRelZ = vz - windVz;
-  const airspeedMs = Math.max(1, Math.hypot(vRelX, vRelY, vRelZ));
+  const airspeedMs = Math.max(0.5, Math.hypot(vRelX, vRelY, vRelZ));
   const skillAgility = ctx.skillBonuses?.agilityMult ?? 1.0;
-  const kamikazeAgility = ctx.kamikazeArmed ? 1.22 : 1.0;
-  const authority =
-    Math.min(1.0, Math.max(isArcade ? 0.55 : 0.38, airspeedMs / 56)) *
-    (isArcade ? 1.28 : 1.0) *
-    skillAgility *
-    kamikazeAgility;
+  const kamikazeAgility = ctx.kamikazeArmed ? 1.24 : 1.0;
 
-  // Apply pitch, roll, yaw inputs + subtle turbulence kick
-  const turbScale = isArcade ? 0.55 : 1.0;
-  const turbPitch = weather.turbulenceIntensity * 0.09 * turbScale * Math.sin(ctx.elapsedTimeSec * 5.7);
-  const turbRoll = weather.turbulenceIntensity * 0.14 * turbScale * Math.cos(ctx.elapsedTimeSec * 4.9);
-
-  roll += (input.rollInput * airframe.maxRollRateRad * authority + turbRoll) * simDt;
-  // Auto-level gently when no roll input is held
-  if (Math.abs(input.rollInput) < 0.02) {
-    roll *= Math.exp(-(isArcade ? 2.1 : 1.25) * simDt);
-  }
-  roll = Math.max(-Math.PI * 0.72, Math.min(Math.PI * 0.72, roll));
-
-  pitch += (input.pitchInput * airframe.maxPitchRateRad * authority + turbPitch) * simDt;
-  if (Math.abs(input.pitchInput) < 0.012) {
-    pitch *= Math.exp(-(isArcade ? 0.16 : 0.12) * simDt);
-  }
-  pitch = Math.max(-Math.PI * 0.45, Math.min(Math.PI * 0.45, pitch));
-
-  // Coordinated bank-to-turn + rudder yaw (+roll = left wing down => turns left / +yaw)
-  const bankTurnRate = Math.sin(roll) * (atmos.localGravityMs2 / Math.max(35, airspeedMs)) * (isArcade ? 2.45 : 1.95);
-  yaw = wrapAngleRad(yaw + (input.yawInput * airframe.maxYawRateRad * authority + bankTurnRate) * simDt);
-
-  // Forward unit vector in Three.js space (+X East, +Y Up, -Z North)
-  const cosP = Math.cos(pitch);
-  const fwdX = -Math.sin(yaw) * cosP;
-  const fwdY = Math.sin(pitch);
-  const fwdZ = -Math.cos(yaw) * cosP;
-
-  // Starboard unit vector (fwd x worldUp = (cos(yaw), 0, -sin(yaw))) and wing-normal lift vector
-  const rightX = Math.cos(yaw);
-  const rightZ = -Math.sin(yaw);
-  const sinR = Math.sin(roll);
-  const cosR = Math.cos(roll);
-
-  const upBaseX = Math.sin(yaw) * Math.sin(pitch);
-  const upBaseY = Math.cos(pitch);
-  const upBaseZ = Math.cos(yaw) * Math.sin(pitch);
-
-  const wingUpX = upBaseX * cosR - rightX * sinR;
-  const wingUpY = upBaseY * cosR;
-  const wingUpZ = upBaseZ * cosR - rightZ * sinR;
-
-  // Angle of attack (AoA) between relative airspeed and body forward vector
-  const dirX = vRelX / airspeedMs;
-  const dirY = vRelY / airspeedMs;
-  const dirZ = vRelZ / airspeedMs;
-  const upDot = dirX * wingUpX + dirY * wingUpY + dirZ * wingUpZ;
-  const aoaRad = Math.atan2(-upDot, Math.max(0.1, dirX * fwdX + dirY * fwdY + dirZ * fwdZ));
-  const aoaDeg = (aoaRad * 180) / Math.PI;
-
-  const stallRad = (airframe.stallAngleDeg * Math.PI) / 180;
-  const minStallSpeedMs = Math.min(isArcade ? 38 : 46, 16 + Math.sqrt(airframe.dryMassKg / Math.max(1, airframe.wingAreaM2)) * 2.8);
-  const stalling = Math.abs(aoaRad) > stallRad && airspeedMs < minStallSpeedMs;
-
-  // Effective aerodynamic parameters (including Sandbox modifiers)
   const wingArea =
-    airframe.wingAreaM2 * (ctx.sandbox.enabled ? ctx.sandbox.wingAreaMultiplier : 1.0);
+    airframe.wingAreaM2 * (ctx.sandbox.enabled ? ctx.sandbox.wingAreaMultiplier : 1.0) * wingHealth;
   const totalMassKg =
     (airframe.dryMassKg + propulsion.massKg + sensor.massKg + fuelKg + ctx.ordnanceMassKg) *
     (ctx.sandbox.enabled ? ctx.sandbox.massMultiplier : 1.0);
 
-  // Lift coefficient Cl(alpha) with smooth post-stall drop
-  const clSlope = (2 * Math.PI * airframe.aspectRatio) / (airframe.aspectRatio + 2);
-  const clBase = isArcade ? 0.34 : 0.28; // Cambered wing baseline lift
-  let cl = clBase + clSlope * aoaRad;
-  if (Math.abs(aoaRad) > stallRad) {
-    cl *= isArcade ? 0.72 : 0.55;
-  }
-  cl = Math.max(-airframe.clMax * 0.65, Math.min(airframe.clMax * (isArcade ? 1.15 : 1.0), cl));
-
-  // Induced + parasitic drag (energy retention tuned for dive-climb Boom-and-Zoom + turn bleed)
-  const eOswald = 0.84;
-  const turnBleed = 1 + Math.min(0.42, Math.abs(aoaRad) * 0.65);
-  const cdInduced = ((cl * cl) / (Math.PI * airframe.aspectRatio * eOswald)) * turnBleed;
-  const mach = airspeedMs / atmos.speedOfSoundMs;
-  const waveDrag = mach > 0.88 ? Math.pow(mach - 0.88, 2) * 0.12 : 0;
-  const skillDragMult = ctx.skillBonuses?.dragMult ?? 1.0;
-  const cd = (airframe.cd0 * (isArcade ? 0.82 : 1.0) * skillDragMult) + cdInduced + waveDrag;
-
-  const dynamicPressure = 0.5 * atmos.airDensityKgM3 * airspeedMs * airspeedMs;
-  const liftN = dynamicPressure * wingArea * cl;
-  const dragN = dynamicPressure * wingArea * cd;
-
-  // Propulsion thrust (with airframe thrust-class scaling, WEP afterburner, Turbomachinery skill & Kamikaze terminal surge)
-  const thrustMult = (ctx.sandbox.enabled ? ctx.sandbox.thrustMultiplier : 1.0) * (ctx.skillBonuses?.thrustMult ?? 1.0);
-  const airframeThrustScale =
-    airframe.dryMassKg < 550 ? Math.min(1.0, Math.max(0.22, (airframe.dryMassKg + 140) / 840)) : 1.0;
-  const kamikazeBoost = ctx.kamikazeArmed ? 1.45 : 1.0;
+  const thrustMult =
+    (ctx.sandbox.enabled ? ctx.sandbox.thrustMultiplier : 1.0) *
+    (ctx.skillBonuses?.thrustMult ?? 1.0) *
+    propulsionHealth;
   const hasFuel = ctx.disableFuelDepletion ? true : fuelKg > 0.5;
-  const machFactor = mach > propulsion.maxMach ? Math.max(0.18, 1 - (mach - propulsion.maxMach) * 1.35) : 1.0;
-  const airDensityThrustFactor = Math.min(1.15, Math.pow(atmos.airDensityKgM3 / 1.225, 0.55));
-  const wepThrustMult = throttle > 1.0 ? 1.0 + (throttle - 1.0) * 2.8 : 1.0;
-  const thrustN = hasFuel
-    ? propulsion.maxThrustN *
-      airframeThrustScale *
-      kamikazeBoost *
-      Math.min(1.0, throttle) *
-      wepThrustMult *
-      thrustMult *
-      machFactor *
-      airDensityThrustFactor *
-      (isArcade ? 1.15 : 1.0)
-    : 0;
+  const kamikazeBoost = ctx.kamikazeArmed ? 1.45 : 1.0;
 
-  // Solar photovoltaic regeneration & fuel state (disabled in Stage A+ gameplay when disableFuelDepletion is true)
+  let aoaDeg = 0;
+  let stalling = false;
+  let gLoad = 1.0;
   let solarChargeRateW = 0;
-  if (!ctx.disableFuelDepletion) {
-    solarChargeRateW =
-      solar.irradianceWm2 *
-      airframe.solarWingAreaM2 *
-      0.24 *
-      sensor.solarEfficiencyBonus *
-      (ctx.skillBonuses?.solarChargeMult ?? 1.0);
-    const wepBurnMult = throttle > 1.0 ? 1.65 : 1.0;
-    const skillFuelBurnMult = ctx.skillBonuses?.fuelBurnMult ?? 1.0;
-    const fuelBurnKg = thrustN * propulsion.specificFuelConsumption * wepBurnMult * skillFuelBurnMult * 1e-5 * simDt;
-    const solarFuelEquivalent = (solarChargeRateW / 45000) * simDt;
-    fuelKg = Math.max(0, Math.min(airframe.maxFuelKg, fuelKg - fuelBurnKg + solarFuelEquivalent));
+  let onGround = false;
+
+  if (family === 'multirotor') {
+    // FAMILY 2: Heavy Multirotor (Hover, VTOL climb/descent, tilt-for-thrust, instant electric yaw)
+    const maxTiltRad = isArcade ? 0.55 : isSimulator ? 0.78 : 0.68;
+    const turbScale = isArcade ? 0.45 : isSimulator ? 1.25 : 0.85;
+    const turbPitch = weather.turbulenceIntensity * 0.06 * turbScale * Math.sin(ctx.elapsedTimeSec * 5.7);
+    const turbRoll = weather.turbulenceIntensity * 0.08 * turbScale * Math.cos(ctx.elapsedTimeSec * 4.9);
+
+    const rotAuthority = (isArcade ? 1.15 : isSimulator ? 0.92 : 1.0) * skillAgility * controlHealth;
+    roll += (input.rollInput * airframe.maxRollRateRad * rotAuthority + turbRoll) * simDt;
+    pitch += (input.pitchInput * airframe.maxPitchRateRad * rotAuthority + turbPitch) * simDt;
+    yaw = wrapAngleRad(yaw + input.yawInput * airframe.maxYawRateRad * rotAuthority * 1.2 * simDt);
+
+    // Self-leveling damper (reduced in Simulator manual mode)
+    const levelRate = isSimulator ? 0.45 : isArcade ? 3.2 : 2.1;
+    if (Math.abs(input.rollInput) < 0.02) roll *= Math.exp(-levelRate * simDt);
+    if (Math.abs(input.pitchInput) < 0.02) pitch *= Math.exp(-levelRate * simDt);
+
+    roll = Math.max(-maxTiltRad, Math.min(maxTiltRad, roll));
+    pitch = Math.max(-maxTiltRad, Math.min(maxTiltRad, pitch));
+
+    const fwdX = -Math.sin(yaw);
+    const fwdZ = -Math.cos(yaw);
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+
+    // Collective rotor thrust sustains hover near ~55% throttle; >55% climbs vertically; <55% descends cleanly
+    const hoverWeightN = totalMassKg * atmos.localGravityMs2;
+    const rotorThrustN = hasFuel
+      ? hoverWeightN * (0.45 + throttle * 1.15) * kamikazeBoost * thrustMult * wingHealth
+      : 0;
+    const horizDriveN = hoverWeightN * (isArcade ? 2.4 : 1.95) * thrustMult;
+    const tiltFactorFwd = -Math.sin(pitch) * 1.35 + Math.max(0, throttle - 0.55) * 0.72;
+    const tiltFactorLat = -Math.sin(roll) * 1.25;
+
+    const dragCoef = 1.55 * (1 + (1 - wingHealth) * 0.5) * (ctx.skillBonuses?.dragMult ?? 1.0);
+    const fx = (fwdX * tiltFactorFwd + rightX * tiltFactorLat) * horizDriveN - 0.5 * atmos.airDensityKgM3 * dragCoef * vRelX * airspeedMs;
+    const fy = rotorThrustN * Math.cos(roll) * Math.cos(pitch) - hoverWeightN - 0.5 * atmos.airDensityKgM3 * 1.9 * vRelY * Math.abs(vRelY);
+    const fz = (fwdZ * tiltFactorFwd + rightZ * tiltFactorLat) * horizDriveN - 0.5 * atmos.airDensityKgM3 * dragCoef * vRelZ * airspeedMs;
+
+    vx += (fx / totalMassKg + atmos.coriolisAccelX) * simDt;
+    vy += (fy / totalMassKg) * simDt;
+    vz += (fz / totalMassKg + atmos.coriolisAccelZ) * simDt;
+
+    stalling = false;
+    aoaDeg = (pitch * 180) / Math.PI;
+    gLoad = Math.max(0.15, Math.min(airframe.maxG, rotorThrustN / Math.max(1, hoverWeightN)));
+  } else {
+    // FAMILIES 1, 3, 4: Fixed-Wing Prop, Jet-Powered Stealth/Interceptor, Loitering UAV
+    const stallFloor =
+      family === 'jet_fixed_wing' ? 62 : family === 'loitering_uav' ? 38 : 44;
+    const familyBias =
+      family === 'jet_fixed_wing'
+        ? 1.18
+        : family === 'loitering_uav'
+          ? ctx.kamikazeArmed
+            ? 1.32
+            : 0.94
+          : 1.0;
+
+    const minAuthorityFloor = isArcade ? 0.55 : isSimulator ? 0.24 : 0.36;
+    const presetAgility = isArcade ? 1.25 : isSimulator ? 0.92 : 1.0;
+    const authority =
+      Math.min(1.0, Math.max(minAuthorityFloor, airspeedMs / stallFloor)) *
+      presetAgility *
+      familyBias *
+      skillAgility *
+      kamikazeAgility *
+      controlHealth;
+
+    const turbScale = isArcade ? 0.5 : isSimulator ? 1.35 : 1.0;
+    const turbPitch = weather.turbulenceIntensity * 0.09 * turbScale * Math.sin(ctx.elapsedTimeSec * 5.7);
+    const turbRoll = weather.turbulenceIntensity * 0.14 * turbScale * Math.cos(ctx.elapsedTimeSec * 4.9);
+
+    // Subtle propeller torque / P-factor in Simulator mode for fixed-wing props
+    const propTorqueRoll =
+      isSimulator && family === 'fixed_wing_prop' ? (throttle - 0.65) * 0.12 : 0;
+
+    roll += (input.rollInput * airframe.maxRollRateRad * authority + turbRoll + propTorqueRoll) * simDt;
+    if (Math.abs(input.rollInput) < 0.02 && !isSimulator) {
+      roll *= Math.exp(-(isArcade ? 2.1 : 1.15) * simDt);
+    }
+    const maxRoll = family === 'jet_fixed_wing' ? Math.PI * 0.85 : Math.PI * 0.72;
+    roll = Math.max(-maxRoll, Math.min(maxRoll, roll));
+
+    pitch += (input.pitchInput * airframe.maxPitchRateRad * authority + turbPitch) * simDt;
+    if (Math.abs(input.pitchInput) < 0.012 && !isSimulator) {
+      pitch *= Math.exp(-(isArcade ? 0.16 : 0.1) * simDt);
+    }
+    pitch = Math.max(-Math.PI * 0.45, Math.min(Math.PI * 0.45, pitch));
+
+    const bankTurnMult = isArcade ? 2.45 : isSimulator ? 1.72 : 1.95;
+    const bankTurnRate = Math.sin(roll) * (atmos.localGravityMs2 / Math.max(35, airspeedMs)) * bankTurnMult;
+    yaw = wrapAngleRad(yaw + (input.yawInput * airframe.maxYawRateRad * authority + bankTurnRate) * simDt);
+
+    const cosP = Math.cos(pitch);
+    const fwdX = -Math.sin(yaw) * cosP;
+    const fwdY = Math.sin(pitch);
+    const fwdZ = -Math.cos(yaw) * cosP;
+
+    const rightX = Math.cos(yaw);
+    const rightZ = -Math.sin(yaw);
+    const sinR = Math.sin(roll);
+    const cosR = Math.cos(roll);
+
+    const upBaseX = Math.sin(yaw) * Math.sin(pitch);
+    const upBaseY = Math.cos(pitch);
+    const upBaseZ = Math.cos(yaw) * Math.sin(pitch);
+
+    const wingUpX = upBaseX * cosR - rightX * sinR;
+    const wingUpY = upBaseY * cosR;
+    const wingUpZ = upBaseZ * cosR - rightZ * sinR;
+
+    const dirX = vRelX / airspeedMs;
+    const dirY = vRelY / airspeedMs;
+    const dirZ = vRelZ / airspeedMs;
+    const upDot = dirX * wingUpX + dirY * wingUpY + dirZ * wingUpZ;
+    const aoaRad = Math.atan2(-upDot, Math.max(0.1, dirX * fwdX + dirY * fwdY + dirZ * fwdZ));
+    aoaDeg = (aoaRad * 180) / Math.PI;
+
+    const stallRad = (airframe.stallAngleDeg * Math.PI) / 180;
+    const minStallSpeedMs =
+      family === 'jet_fixed_wing'
+        ? isSimulator
+          ? 56
+          : 44
+        : Math.min(isArcade ? 38 : isSimulator ? 52 : 46, 16 + Math.sqrt(airframe.dryMassKg / Math.max(1, airframe.wingAreaM2)) * 2.8);
+    stalling = Math.abs(aoaRad) > stallRad && airspeedMs < minStallSpeedMs;
+
+    const clSlope = (2 * Math.PI * airframe.aspectRatio) / (airframe.aspectRatio + 2);
+    const clBase = isArcade ? 0.34 : isSimulator ? 0.22 : 0.28;
+    let cl = clBase + clSlope * aoaRad;
+    if (Math.abs(aoaRad) > stallRad) {
+      cl *= isArcade ? 0.72 : isSimulator ? 0.42 : 0.55;
+    }
+    cl = Math.max(-airframe.clMax * 0.65, Math.min(airframe.clMax * (isArcade ? 1.15 : 1.0), cl));
+
+    const eOswald = family === 'jet_fixed_wing' ? 0.88 : family === 'loitering_uav' ? 0.79 : 0.84;
+    const turnBleed = 1 + Math.min(0.45, Math.abs(aoaRad) * (isSimulator ? 0.8 : 0.65));
+    const cdInduced = ((cl * cl) / (Math.PI * airframe.aspectRatio * eOswald)) * turnBleed;
+    const mach = airspeedMs / atmos.speedOfSoundMs;
+    const waveDrag = mach > 0.88 ? Math.pow(mach - 0.88, 2) * (family === 'jet_fixed_wing' ? 0.085 : 0.14) : 0;
+    const gearDragPenalty = gearDeployed ? 0.022 : 0;
+    const wingDamageDrag = (1 - wingHealth) * 0.045;
+    const skillDragMult = ctx.skillBonuses?.dragMult ?? 1.0;
+    const cd =
+      airframe.cd0 * (isArcade ? 0.82 : isSimulator ? 1.08 : 1.0) * skillDragMult +
+      cdInduced +
+      waveDrag +
+      gearDragPenalty +
+      wingDamageDrag;
+
+    const dynamicPressure = 0.5 * atmos.airDensityKgM3 * airspeedMs * airspeedMs;
+    let liftN = dynamicPressure * wingArea * cl;
+    const dragN = dynamicPressure * wingArea * cd;
+
+    // Ground effect cushion within 1 wingspan above ground
+    const preGroundY = Math.max(theater.waterLevelM, groundHeightAt(ctx.theaterId, x, z));
+    const preAgl = Math.max(0, y - preGroundY);
+    if (preAgl < airframe.wingspanM) {
+      liftN *= 1 + 0.18 * (1 - preAgl / Math.max(1, airframe.wingspanM));
+    }
+
+    const airframeThrustScale =
+      family === 'jet_fixed_wing'
+        ? 1.08
+        : airframe.dryMassKg < 550
+          ? Math.min(1.0, Math.max(0.24, (airframe.dryMassKg + 140) / 840))
+          : 1.0;
+    const propMachRolloff =
+      family === 'fixed_wing_prop' && mach > propulsion.optimalMach
+        ? Math.max(0.22, 1 - (mach - propulsion.optimalMach) * 2.1)
+        : 1.0;
+    const machFactor =
+      (mach > propulsion.maxMach ? Math.max(0.18, 1 - (mach - propulsion.maxMach) * 1.35) : 1.0) * propMachRolloff;
+    const airDensityThrustFactor = Math.min(1.15, Math.pow(atmos.airDensityKgM3 / 1.225, 0.55));
+    const wepThrustMult = throttle > 1.0 ? 1.0 + (throttle - 1.0) * (family === 'jet_fixed_wing' ? 3.2 : 2.8) : 1.0;
+    const thrustN = hasFuel
+      ? propulsion.maxThrustN *
+        airframeThrustScale *
+        kamikazeBoost *
+        Math.min(1.0, throttle) *
+        wepThrustMult *
+        thrustMult *
+        machFactor *
+        airDensityThrustFactor *
+        (isArcade ? 1.15 : 1.0)
+      : 0;
+
+    if (!ctx.disableFuelDepletion) {
+      solarChargeRateW =
+        solar.irradianceWm2 *
+        airframe.solarWingAreaM2 *
+        0.24 *
+        sensor.solarEfficiencyBonus *
+        (ctx.skillBonuses?.solarChargeMult ?? 1.0);
+      const wepBurnMult = throttle > 1.0 ? 1.65 : 1.0;
+      const skillFuelBurnMult = ctx.skillBonuses?.fuelBurnMult ?? 1.0;
+      const fuelBurnKg = thrustN * propulsion.specificFuelConsumption * wepBurnMult * skillFuelBurnMult * 1e-5 * simDt;
+      const solarFuelEquivalent = (solarChargeRateW / 45000) * simDt;
+      fuelKg = Math.max(0, Math.min(airframe.maxFuelKg, fuelKg - fuelBurnKg + solarFuelEquivalent));
+    }
+
+    const fx = thrustN * fwdX + liftN * wingUpX - dragN * dirX + totalMassKg * atmos.coriolisAccelX;
+    const fy = thrustN * fwdY + liftN * wingUpY - dragN * dirY - totalMassKg * atmos.localGravityMs2;
+    const fz = thrustN * fwdZ + liftN * wingUpZ - dragN * dirZ + totalMassKg * atmos.coriolisAccelZ;
+
+    vx += (fx / totalMassKg) * simDt;
+    vy += (fy / totalMassKg) * simDt;
+    vz += (fz / totalMassKg) * simDt;
+
+    // Weathercock alignment damping (reduced in Simulator for realistic slip/drift)
+    const speed = Math.hypot(vx, vy, vz);
+    const alignCoef = isArcade ? 3.85 : isSimulator ? 1.35 : 2.35;
+    const alignRate = Math.min(1, alignCoef * simDt);
+    vx += (fwdX * speed - vx) * alignRate;
+    vy += (fwdY * speed - vy) * alignRate * (isSimulator ? 0.25 : 0.42);
+    vz += (fwdZ * speed - vz) * alignRate;
+
+    // Stall nose-drop torque in Simulator / Realistic when airspeed collapses
+    if (stalling && isSimulator) {
+      pitch = Math.max(-0.55, pitch - 0.55 * simDt);
+    }
+
+    gLoad = Math.max(-3, Math.min(airframe.maxG + 2, liftN / (totalMassKg * 9.80665)));
   }
-
-  // Sum forces in world space
-  // Lift acts perpendicular to relative airflow along wingUp projection
-  const fx = thrustN * fwdX + liftN * wingUpX - dragN * dirX + totalMassKg * atmos.coriolisAccelX;
-  const fy = thrustN * fwdY + liftN * wingUpY - dragN * dirY - totalMassKg * atmos.localGravityMs2;
-  const fz = thrustN * fwdZ + liftN * wingUpZ - dragN * dirZ + totalMassKg * atmos.coriolisAccelZ;
-
-  // Smooth aerodynamic weathervaning stability (align velocity gradually with nose)
-  const ax = fx / totalMassKg;
-  const ay = fy / totalMassKg;
-  const az = fz / totalMassKg;
-
-  vx += ax * simDt;
-  vy += ay * simDt;
-  vz += az * simDt;
-
-  // Lateral & vertical weathercock damping keeps flight crisp and responsive for players
-  const speed = Math.hypot(vx, vy, vz);
-  const alignRate = Math.min(1, (isArcade ? 3.85 : 2.35) * simDt);
-  vx += (fwdX * speed - vx) * alignRate;
-  vy += (fwdY * speed - vy) * alignRate * 0.42;
-  vz += (fwdZ * speed - vz) * alignRate;
 
   x += vx * simDt;
   y += vy * simDt;
   z += vz * simDt;
 
-  // Soft ceiling & world perimeter turn-back / boundary clamp
+  // Soft perimeter boundary
   const maxRadius = theater.worldRadiusM * 0.96;
   const distFromCenter = Math.hypot(x, z);
   if (distFromCenter > maxRadius) {
     const scale = maxRadius / distFromCenter;
     x *= scale;
     z *= scale;
-    // Gently steer inward
     const inwardYaw = Math.atan2(x, z);
     yaw = yaw + Math.sin(inwardYaw - yaw) * 0.15;
   }
 
-  // Terrain collision & ground clearance floor (disabled pull-up cushion when kamikaze dive is armed)
+  // Terrain contact, gear rollout, multirotor hover landing, or automatic recovery cushion
   const groundY = Math.max(theater.waterLevelM, groundHeightAt(ctx.theaterId, x, z));
   let aglMeters = y - groundY;
+  const gearClearance = family === 'multirotor' ? 0.75 : 1.1;
+
   if (ctx.kamikazeArmed) {
     if (aglMeters < 0.5) {
       y = groundY + 0.5;
       aglMeters = 0.5;
     }
+  } else if (family === 'multirotor' || gearDeployed || isSimulator) {
+    if (aglMeters <= gearClearance) {
+      const hardSinkThreshold = gearDeployed ? -7.5 : family === 'multirotor' ? -6.5 : -4.0;
+      if (vy < hardSinkThreshold) {
+        const gearFactor = 0.55 + 0.45 * (cond.landingGear / 100);
+        hp = Math.max(0, hp - (Math.abs(vy) - Math.abs(hardSinkThreshold)) * (2.1 / gearFactor));
+      }
+      y = groundY + gearClearance;
+      aglMeters = gearClearance;
+      onGround = true;
+      vy = Math.max(0, vy);
+      roll *= Math.exp(-6.0 * simDt);
+      pitch = Math.max(-0.04, Math.min(0.16, pitch));
+      const brakeDrag = Math.exp(-(throttle < 0.22 ? 0.85 : 0.22) * simDt);
+      vx *= brakeDrag;
+      vz *= brakeDrag;
+    }
   } else if (aglMeters < 6) {
-    // Terrain scrape / automatic terrain-following recovery cushion (deals damage if diving hard)
+    // Terrain scrape / automatic terrain-following recovery cushion (airborne fixed-wing combat mode)
     if (vy < -22) {
       hp = Math.max(0, hp - Math.abs(vy) * 0.85);
     }
@@ -507,11 +646,6 @@ export function stepDroneFlight(
 
   y = Math.min(28000, y);
 
-  // Instantaneous G-load felt by airframe
-  const gLoad = Math.max(-3, Math.min(airframe.maxG + 2, (liftN / (totalMassKg * 9.80665))));
-
-  // Recompute authoritative post-integration telemetry:
-  // distinguish wind-relative airspeed from inertial ground speed & Mach
   const postRelVx = vx - windVx;
   const postRelVy = vy - windVy;
   const postRelVz = vz - windVz;
@@ -541,6 +675,9 @@ export function stepDroneFlight(
     hp,
     fuelKg,
     solarChargeRateW,
+    gearDeployed,
+    onGround,
+    conditions: cond,
   };
 }
 

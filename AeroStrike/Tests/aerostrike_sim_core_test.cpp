@@ -96,7 +96,25 @@ static void testFourFlightClassesAndFuelRule() {
         assert(st.airspeedMs > 1.0);
     }
 
-    std::cout << "[PASS] DroneFlightModel 4 classes & fuel depletion disabled\n";
+    // Verify Simulator preset & degraded propulsion health produce measurably lower speed
+    FlightEnvironmentContext simEnvHealthy = env;
+    simEnvHealthy.preset = EFlightPreset::Simulator;
+    FlightEnvironmentContext simEnvDamaged = simEnvHealthy;
+    simEnvDamaged.propulsionHealth = 0.45;
+    AirframeFlightSpec jetSpec;
+    jetSpec.family = EFlightModelFamily::JetPowered;
+    jetSpec.dryMassKg = 1134.0;
+    jetSpec.maxThrustN = 34000.0;
+    DroneFlightState healthySt, damagedSt;
+    healthySt.throttle = 1.0;
+    damagedSt.throttle = 1.0;
+    for (int f = 0; f < 120; ++f) {
+        healthySt = stepDroneFlight(healthySt, jetSpec, FlightControlInput{}, simEnvHealthy, 1.0 / 60.0);
+        damagedSt = stepDroneFlight(damagedSt, jetSpec, FlightControlInput{}, simEnvDamaged, 1.0 / 60.0);
+    }
+    assert(healthySt.airspeedMs > damagedSt.airspeedMs + 10.0);
+
+    std::cout << "[PASS] DroneFlightModel 4 classes, Simulator preset & fuel depletion disabled\n";
 }
 
 static void testCompatibilityAuditAndLoadoutNormalization() {
@@ -159,6 +177,15 @@ static void testCompatibilityAuditAndLoadoutNormalization() {
         lancet, { "dap6_minigun_pod", "mam_l", "fire_storm_250", "fire_storm_250" }, catalog, false);
     for (const auto& s : normalized) {
         assert(s == "songar_556");
+    }
+
+    // The catalog may have no compatible fallback. Never silently mount an invalid variant.
+    const std::vector<WeaponVariantSpec> onlyIncompatible{ fireStorm };
+    const auto noCompatible = normalizeLoadoutSlots(
+        lancet, { "fire_storm_250", "fire_storm_250", "fire_storm_250", "fire_storm_250" },
+        onlyIncompatible, false);
+    for (const auto& slot : noCompatible) {
+        assert(slot.empty());
     }
 
     std::cout << "[PASS] WeaponFamilyCore compatibility separation & safe normalization\n";

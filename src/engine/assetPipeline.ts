@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
-import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+import { HDRLoader } from 'three/addons/loaders/HDRLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 
 export interface AssetPipelineStats {
@@ -21,14 +21,14 @@ export interface AssetPipelineStats {
 /**
  * Shared Three.js Stage-A asset loader & cache configuring:
  * - GLTFLoader + DRACOLoader (/libs/draco/) + MeshoptDecoder + KTX2Loader (/libs/basis/)
- * - RGBELoader (HDRI IBL)
+ * - HDRLoader (HDRI IBL)
  * - TextureLoader (proper colorSpace & anisotropy)
  * - Recursive Three.js resource disposal tracking
  */
 export class ThreeAssetPipeline {
   private readonly loadingManager: THREE.LoadingManager;
   private readonly textureLoader: THREE.TextureLoader;
-  private readonly rgbeLoader: RGBELoader;
+  private readonly hdrLoader: HDRLoader;
   private readonly gltfLoader: GLTFLoader;
   private readonly dracoLoader: DRACOLoader;
   private readonly ktx2Loader: KTX2Loader;
@@ -68,7 +68,7 @@ export class ThreeAssetPipeline {
     };
 
     this.textureLoader = new THREE.TextureLoader(this.loadingManager);
-    this.rgbeLoader = new RGBELoader(this.loadingManager);
+    this.hdrLoader = new HDRLoader(this.loadingManager);
 
     this.dracoLoader = new DRACOLoader(this.loadingManager);
     this.dracoLoader.setDecoderPath('/libs/draco/');
@@ -135,7 +135,7 @@ export class ThreeAssetPipeline {
     if (existing) return existing;
 
     const promise = new Promise<THREE.Texture>((resolve, reject) => {
-      this.rgbeLoader.load(
+      this.hdrLoader.load(
         url,
         (equirect) => {
           const pmrem = new THREE.PMREMGenerator(renderer);

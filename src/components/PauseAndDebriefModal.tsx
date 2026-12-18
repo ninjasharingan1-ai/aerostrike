@@ -3,6 +3,7 @@ import {
   Activity,
   Download,
   FileText,
+  Film,
   Fuel,
   MapPin,
   Play,
@@ -46,6 +47,7 @@ interface PauseAndDebriefModalProps {
   onResume: () => void;
   onRestart: () => void;
   onOpenHangar: () => void;
+  onOpenReplay?: () => void;
   onReturnTitle: () => void;
 }
 
@@ -79,6 +81,7 @@ export const PauseAndDebriefModal: React.FC<PauseAndDebriefModalProps> = ({
   onResume,
   onRestart,
   onOpenHangar,
+  onOpenReplay,
   onReturnTitle,
 }) => {
   const [logTab, setLogTab] = useState<'events' | 'telemetry' | 'all'>('all');
@@ -195,6 +198,16 @@ export const PauseAndDebriefModal: React.FC<PauseAndDebriefModalProps> = ({
                     <Wrench className="w-4 h-4 text-amber-400" />
                     Hangar &amp; Sandbox Lab
                   </button>
+                  {onOpenReplay && (
+                    <button
+                      type="button"
+                      onClick={onOpenReplay}
+                      className="w-full py-2.5 px-4 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Film className="w-4 h-4 text-sky-400" />
+                      Scenarios &amp; Replay
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onRestart}
@@ -276,6 +289,16 @@ export const PauseAndDebriefModal: React.FC<PauseAndDebriefModalProps> = ({
                   >
                     Spend Research Credits in Hangar
                   </button>
+                  {onOpenReplay && (
+                    <button
+                      type="button"
+                      onClick={onOpenReplay}
+                      className="w-full py-2.5 px-4 rounded bg-slate-800 hover:bg-slate-700 text-slate-100 text-sm font-medium inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Film className="w-4 h-4 text-sky-400" />
+                      Watch Flight Replay
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={onReturnTitle}

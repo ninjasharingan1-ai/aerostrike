@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { AirframeId, WeaponId } from '../sim/types';
+import { AirframeId, WeaponSlotId } from '../sim/types';
 import { sharedAssetPipeline } from '../engine/assetPipeline';
 import { buildDroneMesh, DroneMeshHandle } from '../engine/droneModels';
 
 interface HangarPreviewCanvasProps {
   airframeId: AirframeId;
-  slots?: [WeaponId, WeaponId, WeaponId, WeaponId];
+  slots?: [WeaponSlotId, WeaponSlotId, WeaponSlotId, WeaponSlotId];
 }
 
 /**
@@ -17,13 +17,13 @@ interface HangarPreviewCanvasProps {
 export const HangarPreviewCanvas: React.FC<HangarPreviewCanvasProps> = ({ airframeId, slots }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const airframeRef = useRef<AirframeId>(airframeId);
-  const slotsRef = useRef<WeaponId[] | undefined>(slots);
+  const slotsRef = useRef<WeaponSlotId[] | undefined>(slots);
   const requestRenderRef = useRef<(() => void) | null>(null);
-  const rebuildModelRef = useRef<((id: AirframeId, wSlots?: WeaponId[]) => void) | null>(null);
+  const rebuildModelRef = useRef<((id: AirframeId, wSlots?: WeaponSlotId[]) => void) | null>(null);
   const setPresetRef = useRef<((preset: 'overview' | 'pylons') => void) | null>(null);
   const [viewPreset, setViewPreset] = useState<'overview' | 'pylons'>('overview');
 
-  const slotsKey = slots ? slots.join(',') : '';
+  const slotsKey = slots ? slots.map((s) => s ?? 'empty').join(',') : '';
 
   useEffect(() => {
     airframeRef.current = airframeId;
@@ -118,7 +118,7 @@ export const HangarPreviewCanvas: React.FC<HangarPreviewCanvasProps> = ({ airfra
     let handle: DroneMeshHandle = buildDroneMesh(airframeRef.current, 0xf59e0b, slotsRef.current);
     scene.add(handle.group);
 
-    rebuildModelRef.current = (nextId: AirframeId, wSlots?: WeaponId[]) => {
+    rebuildModelRef.current = (nextId: AirframeId, wSlots?: WeaponSlotId[]) => {
       if (handle.disposeToken) handle.disposeToken.disposed = true;
       scene.remove(handle.group);
       sharedAssetPipeline.disposeObject3D(handle.group);

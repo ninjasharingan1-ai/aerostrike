@@ -34,7 +34,9 @@ import {
   checkWeaponCompatibility,
   cycleFireMode,
   getAllowedFireModes,
+  getDefaultFireMode,
   normalizeLoadoutConfig,
+  resolveSlotFireMode,
 } from './weaponCompatibility';
 import {
   awardSortieRewards,
@@ -62,8 +64,19 @@ import {
 } from './clock/fixedClock';
 import { SeededRng } from './clock/seededRng';
 import { evaluateConvoyKinematics } from './core/groundConvoys';
+import { createInitialMissionState, evaluateMissionTransitions } from './core/missionDirector';
 import { SimStepInput, SimWorld } from './core/simWorld';
-import { applyGraphicsPreset } from './settings';
+import { parseScenarioJson, sampleReplayAtTime, TIME_TRIAL_CHECKPOINTS } from './scenarios';
+import { applyGraphicsPreset, migrateSettings, SETTINGS_SCHEMA_VERSION } from './settings';
+import {
+  createSocketRateLimiter,
+  sanitizeCallsign,
+  sanitizeCyberAttack,
+  sanitizeDamageAmount,
+  sanitizeEnvSync,
+  sanitizeOrdnanceFire,
+  sanitizePilotState,
+} from './netValidation';
 import { computeAtmosphericGravity, computeSolarState } from './solarGravity';
 import { DroneFlightState, GunAudioProfile, SandboxConfig } from './types';
 
@@ -1554,6 +1567,26 @@ test('M2.2 Test: All 22 STAGE_A_PATHS.audio WAV files exist on disk, manifest ha
   }
 });
 
+test('Pro Visual & Audio Assets Test: All STAGE_A_PATHS.extraAudio WAVs and STAGE_A_PATHS.textures PNGs exist on disk and are valid', () => {
+  const extraAudioEntries = Object.entries(STAGE_A_PATHS.extraAudio);
+  assert.equal(extraAudioEntries.length, 6, `Expected 6 extra propulsion/foley stems, got ${extraAudioEntries.length}`);
+  for (const [key, relUrl] of extraAudioEntries) {
+    const absPath = path.resolve(process.cwd(), 'public', relUrl.replace(/^\//, ''));
+    assert.ok(fs.existsSync(absPath), `Missing extraAudio asset for ${key}: ${absPath}`);
+    const stat = fs.statSync(absPath);
+    assert.ok(stat.size > 10000, `extraAudio asset ${key} unexpectedly small (${stat.size} bytes)`);
+  }
+
+  const texEntries = Object.entries(STAGE_A_PATHS.textures);
+  assert.equal(texEntries.length, 8, `Expected 8 PBR/VFX texture maps, got ${texEntries.length}`);
+  for (const [key, relUrl] of texEntries) {
+    const absPath = path.resolve(process.cwd(), 'public', relUrl.replace(/^\//, ''));
+    assert.ok(fs.existsSync(absPath), `Missing texture asset for ${key}: ${absPath}`);
+    const stat = fs.statSync(absPath);
+    assert.ok(stat.size > 5000, `Texture asset ${key} unexpectedly small (${stat.size} bytes)`);
+  }
+});
+
 test('M2.3/M2.4 Test 1: evaluateConvoyKinematics moves deterministically along terrain and matches across 30, 60, and 144 FPS', () => {
   const sectorConvoy = THEATERS.edwards.landmarks.find((l) => l.type === 'convoy')!;
   assert.ok(sectorConvoy, 'Expected convoy landmark in Sector 04');
@@ -1634,6 +1667,520 @@ test('M2.3/M2.4 Test 2: SimWorld advances 5-phase Combined Experience mission cl
   assert.equal(world.mission.phaseNumber, 5);
   assert.ok(endStep.events.some((e) => e.type === 'game_over' && e.victory === true));
 });
+
+// =============================================================================
+// M2.5-A.1 SECTION B — WEAPON FAMILY PORT, UNARMED SLOTS & AIM/LMB INVARIANTS
+// =============================================================================
+
+test('M2.5-A.1 Test B1: normalizeLoadoutConfig returns null unarmed slots when no compatible catalog weapon exists', () => {
+  // zala_lancet (light_multirotor, maxPylonPayloadKg 15) cannot mount heavy Cat-C pods or heavy missiles in Verified mode
+  const heavyOnlyCatalog = ['dap6_minigun_pod', 'm61_vulcan', 'agm158_jassm', 'mim140_ballistic'] as const;
+  const normalized = normalizeLoadoutConfig(
+    {
+      airframeId: 'zala_lancet',
+      propulsionId: 'edf_quiet',
+      sensorId: 'eoir_das4',
+      slots: ['dap6_minigun_pod', 'm61_vulcan', 'agm158_jassm', 'mim140_ballistic'],
+      slotFireModes: ['auto', 'auto', 'single', 'single'],
+    },
+    false,
+    [...heavyOnlyCatalog],
+  );
+  assert.deepEqual(
+    normalized.slots,
+    [null, null, null, null],
+    'Incompatible catalog entries must fall back to null (unarmed), never fabricate an incompatible weapon',
+  );
+  assert.deepEqual(normalized.slotFireModes, ['single', 'single', 'single', 'single']);
+});
+
+test('M2.5-A.1 Test B2: checkWeaponCompatibility separates gameplayCompatible, historicallyDocumented, and sandboxOverrideUsed', () => {
+  // Verified real-world TB2 + FIRE STORM 250 pairing
+  const tb2Rws = checkWeaponCompatibility('bayraktar_tb2', 'fire_storm_250', false);
+  assert.equal(tb2Rws.compatible, true);
+  assert.equal(tb2Rws.gameplayCompatible, true);
+  assert.equal(tb2Rws.historicallyDocumented, true);
+  assert.equal(tb2Rws.verified, true);
+  assert.equal(tb2Rws.sandboxOverrideUsed, false);
+
+  // Gameplay-compatible only pairing without verified per-airframe documentation (TB2 + AGM-114 Hellfire)
+  const tb2Hellfire = checkWeaponCompatibility('bayraktar_tb2', 'agm114_hellfire', false);
+  assert.equal(tb2Hellfire.compatible, true);
+  assert.equal(tb2Hellfire.gameplayCompatible, true);
+  assert.equal(tb2Hellfire.historicallyDocumented, false);
+  assert.equal(tb2Hellfire.verified, false);
+  assert.equal(tb2Hellfire.sandboxOverrideUsed, false);
+  assert.ok(tb2Hellfire.reason?.toLowerCase().includes('no real-world airframe documentation'));
+
+  // Fictional sandbox override (TB2 + DAP-6 Minigun Pod with Sandbox enabled)
+  const tb2MinigunSandbox = checkWeaponCompatibility('bayraktar_tb2', 'dap6_minigun_pod', true);
+  assert.equal(tb2MinigunSandbox.compatible, true);
+  assert.equal(tb2MinigunSandbox.gameplayCompatible, false);
+  assert.equal(tb2MinigunSandbox.historicallyDocumented, false);
+  assert.equal(tb2MinigunSandbox.sandboxOverrideUsed, true);
+
+  // Explicit empty slot evaluation
+  const emptySlot = checkWeaponCompatibility('bayraktar_tb2', null, true);
+  assert.equal(emptySlot.compatible, false);
+  assert.equal(emptySlot.gameplayCompatible, false);
+  assert.equal(emptySlot.historicallyDocumented, false);
+});
+
+test('M2.5-A.1 Test B3: Unrelated airframe compatibility remains unaffected (Mojave + DAP-6)', () => {
+  const mojaveMinigun = checkWeaponCompatibility('mojave_ucav', 'dap6_minigun_pod', false);
+  assert.equal(mojaveMinigun.compatible, true);
+  assert.equal(mojaveMinigun.gameplayCompatible, true);
+  assert.equal(mojaveMinigun.historicallyDocumented, true);
+  assert.equal(mojaveMinigun.sandboxOverrideUsed, false);
+});
+
+test('M2.5-A.1 Test B4: Stored loadout normalization preserves explicit null unarmed slots and sanitizes invalid/disabled Sandbox gear', () => {
+  const normalized = normalizeLoadoutConfig(
+    {
+      airframeId: 'bayraktar_tb2',
+      propulsionId: 'turboprop_900',
+      sensorId: 'eoir_das4',
+      slots: [null, 'dap6_minigun_pod', 'mam_l', null],
+      slotFireModes: ['single', 'auto', 'single', 'single'],
+    },
+    false,
+  );
+  assert.equal(normalized.slots[0], null, 'Explicit null unarmed slot must be preserved');
+  assert.notEqual(normalized.slots[1], 'dap6_minigun_pod', 'Incompatible Sandbox gun must be replaced when Sandbox is disabled');
+  assert.equal(checkWeaponCompatibility('bayraktar_tb2', normalized.slots[1], false).compatible, true);
+  assert.equal(normalized.slots[2], 'mam_l');
+  assert.equal(normalized.slots[3], null, 'Explicit null unarmed slot must be preserved');
+});
+
+test('M2.5-A.1 Test B5: UI & SimWorld safely handle unarmed (null) weapon slots', () => {
+  assert.deepEqual(getAllowedFireModes(null), ['single']);
+  assert.equal(getDefaultFireMode(null), 'single');
+  assert.equal(resolveSlotFireMode(null, 'auto'), 'single');
+
+  const cfg = SimWorld.createDefaultConfig({ disableFuelDepletion: true });
+  cfg.loadout.slots = [null, null, 'mam_l', null];
+  const world = new SimWorld(cfg, 0x2505);
+
+  assert.deepEqual(world.slotAmmo, [0, 0, WEAPONS.mam_l.ammoPerSlot, 0]);
+  world.setActiveSlot(0);
+  const fireUnarmed = world.fireActiveOrdnance(true, []);
+  assert.equal(fireUnarmed.fired, false);
+  assert.equal(world.activeOrdnance.length, 0);
+  assert.equal(world.cycleActiveFireMode(), 'single');
+
+  const pred = world.predictActiveWeapon([]);
+  assert.equal(pred.weaponId, null);
+  assert.deepEqual(pred.prediction.points, []);
+
+  world.setActiveSlot(2);
+  const fireMamL = world.fireActiveOrdnance(true, []);
+  assert.equal(fireMamL.fired, true);
+  assert.equal(world.activeOrdnance.length, 1);
+});
+
+test('M2.5-A.1 Test B6: Trigger press/hold/release, pause suppression, focus loss, and free-look/camera switch aim stability', () => {
+  const cfg = SimWorld.createDefaultConfig({ disableFuelDepletion: true });
+  cfg.loadout.slots = ['mam_l', 'mam_c', 'r73_archer', 'fire_storm_250'];
+  cfg.loadout.slotFireModes = ['single', 'single', 'single', 'auto'];
+  const world = new SimWorld(cfg, 0x2506);
+
+  // Move mouse to establish a non-zero world-space aim direction
+  const mouse = createMouseInputState();
+  handleMousePointerEnter(mouse, 400, 300);
+  handleMousePointerMove(mouse, { clientX: 520, clientY: 270, movementX: 120, movementY: -30 }, 'aim');
+  const firstFrame = consumeMouseFrameInput(mouse, {
+    aimSensitivity: 1.0,
+    freeLookSensitivity: 1.0,
+    invertY: false,
+    aimSmoothing: 0.4,
+  });
+  world.stepFrame(1 / 60, true, {
+    ...NEUTRAL_STEP_INPUT,
+    aimDeltaYawRad: firstFrame.aimDeltaYawRad,
+    aimDeltaPitchRad: firstFrame.aimDeltaPitchRad,
+  });
+  const lockedAimBeforeLook = world.getDesiredAimDirection();
+
+  // Hold C free look & sweep mouse + toggle camera flags -> desiredAimDir must stay invariant
+  handleMousePointerMove(mouse, { clientX: 700, clientY: 220, movementX: 180, movementY: -50 }, 'freelook');
+  const lookFrame = consumeMouseFrameInput(mouse, {
+    aimSensitivity: 1.0,
+    freeLookSensitivity: 1.0,
+    invertY: false,
+    aimSmoothing: 0.4,
+  });
+  assert.equal(lookFrame.aimDeltaYawRad, 0);
+  assert.notEqual(lookFrame.freeLookDeltaYawRad, 0);
+
+  world.stepFrame(1 / 60, true, {
+    ...NEUTRAL_STEP_INPUT,
+    freeLooking: true,
+    cameraOrbitMode: true,
+    aimDeltaYawRad: lookFrame.aimDeltaYawRad,
+    aimDeltaPitchRad: lookFrame.aimDeltaPitchRad,
+  });
+  assert.deepEqual(world.getDesiredAimDirection(), lockedAimBeforeLook);
+
+  // Switch to automatic gun slot 4: press + hold fires, pause stops firing, focus loss clears pending deltas
+  world.setActiveSlot(3);
+  const beforeAutoAmmo = world.slotAmmo[3];
+  const pressRes = world.fireActiveOrdnance(true, []);
+  assert.equal(pressRes.fired, true);
+  for (let i = 0; i < 20; i++) {
+    world.stepFrame(1 / 60, true, { ...NEUTRAL_STEP_INPUT, firingHeld: true });
+  }
+  const afterHoldAmmo = world.slotAmmo[3];
+  assert.ok(beforeAutoAmmo - afterHoldAmmo >= 2, 'Held auto cannon must fire repeatedly');
+
+  // Pause must not consume ammo or fire even if firingHeld was still set
+  const pausedFire = world.fireActiveOrdnance(false, []);
+  assert.equal(pausedFire.fired, false);
+  for (let i = 0; i < 10; i++) {
+    world.stepFrame(1 / 60, false, { ...NEUTRAL_STEP_INPUT, firingHeld: true });
+  }
+  assert.equal(world.slotAmmo[3], afterHoldAmmo, 'Paused simulation must not fire or drain ammo');
+
+  // Focus loss cancels pending mouse deltas without corrupting aim
+  handleMousePointerMove(mouse, { clientX: 820, clientY: 260, movementX: 120, movementY: 40 }, 'aim');
+  handleMouseFocusLoss(mouse);
+  const postBlur = consumeMouseFrameInput(mouse, {
+    aimSensitivity: 1.0,
+    freeLookSensitivity: 1.0,
+    invertY: false,
+    aimSmoothing: 0.4,
+  });
+  assert.equal(postBlur.aimDeltaYawRad, 0);
+  assert.equal(postBlur.aimDeltaPitchRad, 0);
+});
+
+// =============================================================================
+// V3.0 — RECOVERY, 4 FLIGHT CLASSES, SIMULATOR PRESET, CONDITION & REPLAY TESTS
+// =============================================================================
+
+test('V3 Test 1: Deployment mission phase never auto-skips on elapsed time alone', () => {
+  const m = createInitialMissionState('combined_ops');
+  assert.equal(m.phase, 'deployment');
+
+  // Even after 25s of elapsed simTime, remaining outside ingress (z >= 450) without EO/IR or marks stays in deployment
+  const t1 = evaluateMissionTransitions(m, {
+    simTimeSec: 25.0,
+    droneZ: 700,
+    cameraEoirMode: false,
+    aliveLandmarksCount: 6,
+    convoyAlive: true,
+    gameOverVictory: false,
+  });
+  assert.equal(t1, null);
+  assert.equal(m.phase, 'deployment');
+
+  // Actual spatial ingress across Z < 450 transitions to recon cleanly
+  const t2 = evaluateMissionTransitions(m, {
+    simTimeSec: 25.1,
+    droneZ: 440,
+    cameraEoirMode: false,
+    aliveLandmarksCount: 6,
+    convoyAlive: true,
+    gameOverVictory: false,
+  });
+  assert.equal(t2, 'recon');
+  assert.equal(m.phase, 'recon');
+});
+
+test('V3 Test 2: Four distinct flight families produce differentiated hover, cruise, and Simulator landing physics', () => {
+  // 1. All 14 airframes define an explicit flightFamily
+  const families = new Set(Object.values(AIRFRAMES).map((a) => a.flightFamily));
+  assert.deepEqual(
+    families,
+    new Set(['fixed_wing_prop', 'multirotor', 'jet_fixed_wing', 'loitering_uav']),
+  );
+
+  // 2. Multirotor (baba_yaga) hovers / climbs vertically without stalling at near-zero forward speed
+  let rotorDrone: DroneFlightState = {
+    ...makeBaselineDrone(),
+    vx: 0,
+    vy: 0,
+    vz: -1,
+    airspeedMs: 1,
+    groundSpeedMs: 1,
+    throttle: 0.92,
+  };
+  for (let f = 0; f < 90; f++) {
+    rotorDrone = stepDroneFlight(
+      rotorDrone,
+      { pitchInput: 0, rollInput: 0, yawInput: 0.4, throttleDelta: 0 },
+      {
+        theaterId: 'edwards',
+        weatherId: 'clear',
+        utcHours: 1.3,
+        loadout: { ...DEFAULT_LOADOUT, airframeId: 'baba_yaga', propulsionId: 'hex_electric' },
+        sandbox: DEFAULT_SANDBOX,
+        ordnanceMassKg: 10,
+        elapsedTimeSec: f / 60,
+        flightModel: 'realistic',
+        disableFuelDepletion: true,
+      },
+      1 / 60,
+    );
+  }
+  assert.equal(rotorDrone.stalling, false, 'Multirotor must hover/climb cleanly at low speed');
+  assert.ok(rotorDrone.y > 455, `Expected multirotor climb at high collective throttle, got y=${rotorDrone.y}`);
+
+  // 3. Jet fixed-wing (xq58a) accelerates far faster than prop (bayraktar_tb2)
+  let propSt = makeBaselineDrone();
+  let jetSt = makeBaselineDrone();
+  for (let f = 0; f < 300; f++) {
+    propSt = stepDroneFlight(
+      propSt,
+      { pitchInput: 0, rollInput: 0, yawInput: 0, throttleDelta: 1 },
+      {
+        theaterId: 'edwards',
+        weatherId: 'clear',
+        utcHours: 1.3,
+        loadout: { ...DEFAULT_LOADOUT, airframeId: 'bayraktar_tb2', propulsionId: 'turboprop_900' },
+        sandbox: DEFAULT_SANDBOX,
+        ordnanceMassKg: 40,
+        elapsedTimeSec: f / 60,
+        flightModel: 'simulator',
+        disableFuelDepletion: true,
+      },
+      1 / 60,
+    );
+    jetSt = stepDroneFlight(
+      jetSt,
+      { pitchInput: 0, rollInput: 0, yawInput: 0, throttleDelta: 1 },
+      {
+        theaterId: 'edwards',
+        weatherId: 'clear',
+        utcHours: 1.3,
+        loadout: { ...DEFAULT_LOADOUT, airframeId: 'xq58a', propulsionId: 'turbofan_22kn' },
+        sandbox: DEFAULT_SANDBOX,
+        ordnanceMassKg: 40,
+        elapsedTimeSec: f / 60,
+        flightModel: 'simulator',
+        disableFuelDepletion: true,
+      },
+      1 / 60,
+    );
+  }
+  assert.ok(jetSt.airspeedMs > propSt.airspeedMs + 45, `Jet (${jetSt.airspeedMs}) must outrun prop (${propSt.airspeedMs})`);
+
+  // 4. Gear deployed enables genuine runway surface rollout (onGround = true) without bouncing up to 6m
+  const groundElev = groundHeightAt('edwards', 0, -200);
+  let landingDrone: DroneFlightState = {
+    ...makeBaselineDrone(),
+    x: 0,
+    z: -200,
+    y: groundElev + 1.5,
+    vy: -2.2,
+    vz: -36,
+    throttle: 0.15,
+    gearDeployed: true,
+  };
+  for (let f = 0; f < 30; f++) {
+    landingDrone = stepDroneFlight(
+      landingDrone,
+      { pitchInput: 0, rollInput: 0, yawInput: 0, throttleDelta: -1 },
+      {
+        theaterId: 'edwards',
+        weatherId: 'clear',
+        utcHours: 1.3,
+        loadout: DEFAULT_LOADOUT,
+        sandbox: DEFAULT_SANDBOX,
+        ordnanceMassKg: 0,
+        elapsedTimeSec: f / 60,
+        flightModel: 'simulator',
+        gearDeployed: true,
+        disableFuelDepletion: true,
+      },
+      1 / 60,
+    );
+  }
+  assert.equal(landingDrone.onGround, true, 'Gear-down landing should touch down cleanly on runway surface');
+  assert.ok(landingDrone.aglMeters < 2.0, `Expected runway rollout near AGL ~1.1m, got ${landingDrone.aglMeters}`);
+});
+
+test('V3 Test 3: Component Condition Model degrades thrust/agility on hit and restores 100% on repair', () => {
+  const cfg = SimWorld.createDefaultConfig({ disableFuelDepletion: true, flightModel: 'realistic' });
+  const healthyWorld = new SimWorld(cfg, 0x3301);
+  const damagedWorld = new SimWorld(cfg, 0x3301);
+
+  damagedWorld.applyComponentDamage('propulsion', 70, 'flak');
+  damagedWorld.applyComponentDamage('controls', 60, 'flak');
+  assert.equal(damagedWorld.conditions.propulsion, 30);
+  assert.equal(damagedWorld.conditions.controls, 40);
+  assert.ok(damagedWorld.weaponEvents.some((e) => e.type === 'component_damaged'));
+
+  for (let f = 0; f < 120; f++) {
+    healthyWorld.stepFrame(1 / 60, true, { ...NEUTRAL_STEP_INPUT, throttleDelta: 1 });
+    damagedWorld.stepFrame(1 / 60, true, { ...NEUTRAL_STEP_INPUT, throttleDelta: 1 });
+  }
+  assert.ok(
+    healthyWorld.drone.airspeedMs > damagedWorld.drone.airspeedMs + 8,
+    `Damaged propulsion (${damagedWorld.drone.airspeedMs}) must yield lower airspeed than healthy (${healthyWorld.drone.airspeedMs})`,
+  );
+
+  damagedWorld.repairAllComponents();
+  assert.equal(damagedWorld.conditions.propulsion, 100);
+  assert.equal(damagedWorld.conditions.controls, 100);
+  assert.equal(damagedWorld.drone.hp, damagedWorld.drone.maxHp);
+});
+
+test('V3 Test 4: Settings v1->v2 migration, Simulator preset validation, and mouse deadzone/curve invariants', () => {
+  const legacyRaw = {
+    graphics: { preset: 'low', fovDeg: 60 },
+    controls: { scheme: 'mouse_aim', mouseSensitivity: 1.4 },
+    gameplay: { flightModel: 'simulator' },
+  };
+  const migrated = migrateSettings(legacyRaw);
+  assert.equal(migrated.schemaVersion, SETTINGS_SCHEMA_VERSION);
+  assert.equal(migrated.gameplay.flightModel, 'simulator');
+  assert.equal(migrated.controls.deadzonePx, 0);
+  assert.equal(migrated.controls.responseCurve, 1.0);
+  assert.equal(migrated.controls.keybinds.gear, 'KeyG');
+
+  // Zero delta and sub-deadzone jitter strictly produce 0 radians
+  const dead = convertMouseDeltaPxToRadians(2.5, -1.5, 1.2, BASE_AIM_RAD_PER_PX, false, {
+    deadzonePx: 4,
+    responseCurve: 1.5,
+  });
+  assert.equal(dead.deltaYawRad, 0);
+  assert.equal(dead.deltaPitchRad, 0);
+
+  // Larger deflection clears deadzone smoothly without NaN
+  const active = convertMouseDeltaPxToRadians(40, -20, 1.2, BASE_AIM_RAD_PER_PX, false, {
+    deadzonePx: 4,
+    responseCurve: 1.5,
+  });
+  assert.ok(active.deltaYawRad < 0 && active.deltaPitchRad > 0);
+});
+
+test('V3 Test 5: Time Trial checkpoints, WeaponGameplayEvent emissions, Scenario JSON parser, and ReplayKeyframe sampler', () => {
+  const trialCfg = SimWorld.createDefaultConfig({
+    missionMode: 'time_trial',
+    disableFuelDepletion: true,
+  });
+  const world = new SimWorld(trialCfg, 0x3501);
+  assert.equal(world.checkpoints.length, TIME_TRIAL_CHECKPOINTS.length);
+
+  // Position player inside gate 1 -> advances checkpointsCleared deterministically
+  const g1 = world.checkpoints[0];
+  world.drone.x = g1.x;
+  world.drone.y = g1.y;
+  world.drone.z = g1.z;
+  for (let f = 0; f < 20; f++) {
+    world.stepFrame(1 / 60, true, NEUTRAL_STEP_INPUT, []);
+  }
+  assert.ok(world.checkpointsCleared >= 1, 'Flying through checkpoint gate should advance counter');
+  assert.ok(world.replayKeyframes.length >= 1, 'SimWorld must record ReplayKeyframes');
+
+  // Firing slot emits typed WeaponGameplayEvent
+  world.setActiveSlot(3);
+  world.fireActiveOrdnance(true, []);
+  assert.ok(world.weaponEvents.some((e) => e.type === 'round_fired'));
+
+  // Replay interpolation stays smooth and finite
+  const sampled = sampleReplayAtTime(world.replayKeyframes, 0.12);
+  assert.ok(sampled && Number.isFinite(sampled.x) && Number.isFinite(sampled.airspeedMs));
+
+  // Scenario validator rejects malformed/short input and clamps valid custom JSON
+  const bad = parseScenarioJson('{"name": "x"}');
+  assert.equal(bad.ok, false);
+  const good = parseScenarioJson(
+    JSON.stringify({
+      name: 'High Altitude Storm Trial',
+      theaterId: 'alps',
+      weatherId: 'thunderstorm',
+      missionMode: 'time_trial',
+      spawnPos: { x: 0, y: 1200, z: 600 },
+      checkpoints: [{ x: 0, y: 1100, z: 0, label: 'Ridge Pass' }],
+    }),
+  );
+  assert.equal(good.ok, true);
+  if (good.ok) {
+    assert.equal(good.scenario.theaterId, 'alps');
+    assert.equal(good.scenario.checkpoints.length, 1);
+  }
+});
+
+test('V3 Test 6: Multiplayer netValidation sanitizes NaN/Infinity/OOB payloads, enforces whitelists, and rate-limits sockets', () => {
+  // Callsign sanitization strips HTML/control chars & falls back cleanly
+  assert.equal(sanitizeCallsign('<VIPER>\n\t  01'), 'VIPER 01');
+  assert.equal(sanitizeCallsign('   '), 'VANGUARD-1');
+
+  // Pilot state rejects NaN/Infinity, clamps theater bounds & speed, preserves valid airframe
+  const prevPilot = {
+    x: 100,
+    y: 450,
+    z: -200,
+    vx: 0,
+    vy: 0,
+    vz: -80,
+    pitch: 0,
+    yaw: 0,
+    roll: 0,
+    hp: 115,
+    maxHp: 115,
+    airframeId: 'bayraktar_tb2' as const,
+  };
+  const sanitized = sanitizePilotState(
+    {
+      x: 9999999,
+      y: Number.NaN,
+      z: Number.NEGATIVE_INFINITY,
+      vx: 5000,
+      vy: 5000,
+      vz: 5000,
+      hp: 99999,
+      airframeId: 'hacked_ufo',
+    },
+    'edwards',
+    prevPilot,
+  );
+  const edwardsRadius = THEATERS.edwards.worldRadiusM;
+  assert.equal(sanitized.x, edwardsRadius);
+  assert.equal(sanitized.y, 450);
+  assert.equal(sanitized.z, -200);
+  assert.ok(Math.hypot(sanitized.vx, sanitized.vy, sanitized.vz) <= 1800.001);
+  assert.equal(sanitized.hp, 115);
+  assert.equal(sanitized.airframeId, 'bayraktar_tb2');
+
+  // Unknown weapons and unknown cyber payloads are rejected (null)
+  assert.equal(
+    sanitizeOrdnanceFire(
+      { weaponId: 'nuke_exploit', x: 0, y: 100, z: 0 },
+      'edwards',
+      { x: 0, y: 400, z: 0, vx: 0, vy: 0, vz: -80 },
+    ),
+    null,
+  );
+  assert.ok(
+    sanitizeOrdnanceFire(
+      { weaponId: 'm61_vulcan', x: Number.NaN, y: 500, z: 0, vx: 0, vy: 0, vz: -500 },
+      'edwards',
+      { x: 10, y: 400, z: 20, vx: 0, vy: 0, vz: -80 },
+    ),
+  );
+  assert.equal(sanitizeCyberAttack({ payloadId: 'invalid_hack', targetId: 't1', damageDealt: 999 }), null);
+  const cyberOk = sanitizeCyberAttack({ payloadId: 'scada_sabotage', targetId: 't1', damageDealt: 9999 });
+  assert.equal(cyberOk?.damageDealt, 150);
+
+  // Damage caps & env wrapping
+  assert.equal(sanitizeDamageAmount(99999, 250), 250);
+  assert.equal(sanitizeDamageAmount(Number.NaN, 250), 0);
+  const env = sanitizeEnvSync({ weatherId: 'nonexistent', utcHours: 27.5 });
+  assert.equal(env?.weatherId, undefined);
+  assert.equal(env?.utcHours, 3.5);
+
+  // Sliding-window rate limiter caps at 90 msgs/sec then resets after 1000ms
+  const limiter = createSocketRateLimiter(3);
+  assert.equal(limiter.allow('sock-1', 1000), true);
+  assert.equal(limiter.allow('sock-1', 1100), true);
+  assert.equal(limiter.allow('sock-1', 1200), true);
+  assert.equal(limiter.allow('sock-1', 1300), false);
+  assert.equal(limiter.allow('sock-1', 2100), true);
+});
+
+
 
 
 

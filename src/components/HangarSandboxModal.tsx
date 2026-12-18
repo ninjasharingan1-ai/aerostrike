@@ -39,18 +39,22 @@ import {
 } from '../sim/progression';
 import {
   AirframeId,
+  ComponentConditionState,
   CyberPayloadId,
   GunFireMode,
   GunSubcategory,
   LoadoutConfig,
+  MissionModeId,
   PilotProgression,
   PilotSkillBonuses,
   PilotSkillId,
   PropulsionId,
   SandboxConfig,
   SensorId,
+  TheaterId,
   WeaponCategory,
   WeaponId,
+  WeaponSlotId,
 } from '../sim/types';
 import { HangarPreviewCanvas } from './HangarPreviewCanvas';
 
@@ -60,6 +64,13 @@ interface HangarSandboxModalProps {
   progression: PilotProgression;
   skillBonuses: PilotSkillBonuses;
   sandbox: SandboxConfig;
+  conditions?: ComponentConditionState;
+  onRepairAll?: () => void;
+  onLaunchTrainingPreset?: (preset: {
+    airframeId: AirframeId;
+    missionMode: MissionModeId;
+    theaterId?: TheaterId;
+  }) => void;
   onChangeLoadout: (next: LoadoutConfig) => void;
   onChangeSandbox: (next: SandboxConfig) => void;
   onUnlockItem: (category: 'airframe' | 'propulsion' | 'sensor' | 'weapon' | 'cyber', id: string) => void;
@@ -79,6 +90,9 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
   progression,
   skillBonuses,
   sandbox,
+  conditions,
+  onRepairAll,
+  onLaunchTrainingPreset,
   onChangeLoadout,
   onChangeSandbox,
   onUnlockItem,
@@ -92,6 +106,7 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
   const [ammoFilter, setAmmoFilter] = useState<AmmoCatFilter>('all');
   const [selectedPylonIdx, setSelectedPylonIdx] = useState<number>(0);
+  const [compareAirframeId, setCompareAirframeId] = useState<AirframeId | ''>('');
 
   if (!open) return null;
 
@@ -100,13 +115,14 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
   const sensor = SENSOR_MODULES[loadout.sensorId];
 
   const ordnanceMass = loadout.slots.reduce((sum, wid) => {
-    const w = WEAPONS[wid];
+    const w = wid ? WEAPONS[wid] : undefined;
+    if (!w) return sum;
     return sum + (w.category === 'cannon' ? w.massKg + w.ammoPerSlot * 0.16 : w.massKg * w.ammoPerSlot);
   }, 0);
-  const totalWarheadSalvoKg = loadout.slots.reduce(
-    (sum, wid) => sum + WEAPONS[wid].warheadKg * WEAPONS[wid].ammoPerSlot,
-    0,
-  );
+  const totalWarheadSalvoKg = loadout.slots.reduce((sum, wid) => {
+    const w = wid ? WEAPONS[wid] : undefined;
+    return w ? sum + w.warheadKg * w.ammoPerSlot : sum;
+  }, 0);
   const baseTotalMass =
     airframe.dryMassKg + airframe.maxFuelKg * 0.65 + propulsion.massKg + sensor.massKg + ordnanceMass;
   const effMass = baseTotalMass * (sandbox.enabled ? sandbox.massMultiplier : 1);
@@ -142,7 +158,8 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
   const burstMassKgS = Number(
     loadout.slots
       .reduce((acc, wId) => {
-        const w = WEAPONS[wId];
+        const w = wId ? WEAPONS[wId] : undefined;
+        if (!w) return acc;
         return (
           acc +
           (w.warheadKg * skillBonuses.damageMult) /
@@ -195,10 +212,12 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
     resolveSlotFireMode(loadout.slots[3], loadout.slotFireModes?.[3]),
   ];
 
-  const mountWeaponToPylon = (wId: WeaponId, pylonIdx: number) => {
-    const compat = checkWeaponCompatibility(loadout.airframeId, wId, sandbox.enabled);
-    if (!compat.compatible) return;
-    const nextSlots = [...loadout.slots] as [WeaponId, WeaponId, WeaponId, WeaponId];
+  const mountWeaponToPylon = (wId: WeaponSlotId, pylonIdx: number) => {
+    if (wId !== null) {
+      const compat = checkWeaponCompatibility(loadout.airframeId, wId, sandbox.enabled);
+      if (!compat.compatible) return;
+    }
+    const nextSlots = [...loadout.slots] as [WeaponSlotId, WeaponSlotId, WeaponSlotId, WeaponSlotId];
     nextSlots[pylonIdx] = wId;
     const nextModes = [...currentFireModes] as [GunFireMode, GunFireMode, GunFireMode, GunFireMode];
     nextModes[pylonIdx] = resolveSlotFireMode(wId, undefined);
@@ -218,6 +237,7 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
 
   const setSlotFireMode = (pylonIdx: number, mode: GunFireMode) => {
     const wId = loadout.slots[pylonIdx];
+    if (!wId) return;
     const nextModes = [...currentFireModes] as [GunFireMode, GunFireMode, GunFireMode, GunFireMode];
     nextModes[pylonIdx] = resolveSlotFireMode(wId, mode);
     onChangeLoadout({ ...loadout, slotFireModes: nextModes });
@@ -329,6 +349,40 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
 
               <p className="text-xs text-slate-300 leading-relaxed">{airframe.description}</p>
 
+              {/* Subsystem Condition Readout & Repair */}
+              {conditions && (
+                <div className="bg-slate-950/80 border border-slate-800 rounded p-2.5 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono-tabular">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-slate-400 uppercase">Condition:</span>
+                    {[
+                      ['Body', conditions.body],
+                      ['Wing/Rtr', conditions.wingsRotor],
+                      ['Prop', conditions.propulsion],
+                      ['Ctrl', conditions.controls],
+                      ['Sens', conditions.sensors],
+                      ['Gear', conditions.landingGear],
+                    ].map(([lbl, val]) => (
+                      <span
+                        key={String(lbl)}
+                        className={Number(val) < 90 ? 'text-rose-300 font-bold' : 'text-emerald-300'}
+                      >
+                        {lbl} {Math.round(Number(val))}%
+                      </span>
+                    ))}
+                  </div>
+                  {onRepairAll && (
+                    <button
+                      type="button"
+                      data-testid="hangar-repair-btn"
+                      onClick={onRepairAll}
+                      className="px-2.5 py-1 rounded bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/60 text-emerald-200 font-semibold cursor-pointer"
+                    >
+                      Repair 100%
+                    </button>
+                  )}
+                </div>
+              )}
+
               {/* War Thunder-Style Performance Metric Bars */}
               <div className="space-y-2 font-mono-tabular text-xs">
                 {[
@@ -348,6 +402,58 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                 ))}
               </div>
             </div>
+          </div>
+
+          {/* Airframe Comparison & Training Lab Strip */}
+          <div className="bg-slate-900/70 border border-slate-800 rounded-lg p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="text-slate-300 font-semibold">Compare With:</span>
+              <select
+                data-testid="hangar-compare-select"
+                value={compareAirframeId}
+                onChange={(e) => setCompareAirframeId(e.target.value as AirframeId | '')}
+                className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-white"
+              >
+                <option value="">Select airframe to compare…</option>
+                {(Object.keys(AIRFRAMES) as AirframeId[])
+                  .filter((id) => id !== loadout.airframeId)
+                  .map((id) => (
+                    <option key={id} value={id}>
+                      {AIRFRAMES[id].name} ({AIRFRAMES[id].flightFamily})
+                    </option>
+                  ))}
+              </select>
+              {compareAirframeId && (() => {
+                const cmp = AIRFRAMES[compareAirframeId];
+                const cmpProp = PROPULSION_MODULES[cmp.defaultPropulsionId];
+                return (
+                  <span className="font-mono-tabular text-[11px] text-sky-300 bg-slate-950/90 border border-sky-500/40 rounded px-2.5 py-1">
+                    {cmp.name}: {cmp.dryMassKg}kg (Δ{cmp.dryMassKg - airframe.dryMassKg > 0 ? '+' : ''}{cmp.dryMassKg - airframe.dryMassKg}kg) · M{cmpProp.maxMach} · {cmp.maxG}G · {cmp.flightFamily}
+                  </span>
+                );
+              })()}
+            </div>
+
+            {onLaunchTrainingPreset && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-slate-400">Training Lab:</span>
+                {[
+                  { label: 'Multirotor Hover', airframeId: 'baba_yaga' as AirframeId, missionMode: 'free_flight' as MissionModeId },
+                  { label: 'Jet Mach Envelope', airframeId: 'xq58a' as AirframeId, missionMode: 'free_flight' as MissionModeId },
+                  { label: 'Precision Landing', airframeId: 'bayraktar_tb2' as AirframeId, missionMode: 'precision_landing' as MissionModeId },
+                  { label: 'Canyon Time Trial', airframeId: 'bayraktar_tb2' as AirframeId, missionMode: 'time_trial' as MissionModeId },
+                ].map((lab) => (
+                  <button
+                    key={lab.label}
+                    type="button"
+                    onClick={() => onLaunchTrainingPreset({ airframeId: lab.airframeId, missionMode: lab.missionMode, theaterId: 'edwards' })}
+                    className="px-2 py-1 rounded bg-slate-950 hover:bg-slate-800 border border-slate-700 text-amber-200 cursor-pointer"
+                  >
+                    {lab.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {tab === 'gear' && (
@@ -519,6 +625,7 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                   <div className="space-y-2.5">
                     {[0, 1, 2, 3].map((slotIdx) => {
                       const currentW = loadout.slots[slotIdx];
+                      const currentSpec = currentW ? WEAPONS[currentW] : undefined;
                       return (
                         <div
                           key={slotIdx}
@@ -532,15 +639,23 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                               {pylonLabels[slotIdx]}
                             </label>
                             <div className="text-[11px] text-slate-400 truncate">
-                              {WEAPONS[currentW].origin} · x{WEAPONS[currentW].ammoPerSlot} · {WEAPONS[currentW].warheadKg}kg WH
+                              {currentSpec
+                                ? `${currentSpec.origin} · x${currentSpec.ammoPerSlot} · ${currentSpec.warheadKg}kg WH`
+                                : 'Unarmed / Empty Pylon'}
                             </div>
                           </div>
                           <select
                             id={`pylon-slot-${slotIdx}`}
-                            value={currentW}
-                            onChange={(e) => mountWeaponToPylon(e.target.value as WeaponId, slotIdx)}
+                            value={currentW ?? ''}
+                            onChange={(e) =>
+                              mountWeaponToPylon(
+                                e.target.value === '' ? null : (e.target.value as WeaponId),
+                                slotIdx,
+                              )
+                            }
                             className="w-full sm:w-64 shrink-0 bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white focus:border-amber-400 outline-none"
                           >
+                            <option value="">Empty / Unarmed Slot</option>
                             {(Object.keys(WEAPONS) as WeaponId[]).map((wId) => {
                               const w = WEAPONS[wId];
                               const unlocked = isUnlocked('weapon', wId);
@@ -553,8 +668,10 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                                     : !compat.compatible
                                       ? ' [Airframe Incompatible]'
                                       : compat.sandboxOverrideUsed
-                                        ? ' [Sandbox]'
-                                        : ''}
+                                        ? ' [Sandbox Override]'
+                                        : compat.historicallyDocumented
+                                          ? ' [Doc]'
+                                          : ' [Gameplay Only]'}
                                 </option>
                               );
                             })}
@@ -579,7 +696,7 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                       Hardpoint Munition Choosing &amp; Pylon Placement
                     </h3>
                     <p className="text-xs text-slate-400 mt-0.5">
-                      Select a pylon below, then choose any real-world munition to mount onto your wings/belly bay (live-rendered on the 3D airframe above).
+                      Select a pylon below, then choose any modular game ordnance store to mount onto your wings/belly bay (live-rendered on the 3D airframe above).
                     </p>
                   </div>
                   <div className="text-right font-mono-tabular text-xs">
@@ -596,10 +713,10 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   {[0, 1, 2, 3].map((idx) => {
                     const wId = loadout.slots[idx];
-                    const w = WEAPONS[wId];
+                    const w = wId ? WEAPONS[wId] : undefined;
                     const isSelected = selectedPylonIdx === idx;
                     const compat = checkWeaponCompatibility(loadout.airframeId, wId, sandbox.enabled);
-                    const allowedModes = w.category === 'cannon' ? getAllowedFireModes(wId) : [];
+                    const allowedModes = w && wId && w.category === 'cannon' ? getAllowedFireModes(wId) : [];
                     const activeMode = currentFireModes[idx];
                     return (
                       <div
@@ -619,23 +736,35 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                             <span className={isSelected ? 'text-amber-300 font-bold' : 'text-slate-400'}>
                               {pylonLabels[idx]}
                             </span>
-                            <span className="text-white font-semibold">x{w.ammoPerSlot}</span>
+                            <span className="text-white font-semibold">{w ? `x${w.ammoPerSlot}` : 'EMPTY'}</span>
                           </div>
-                          <div className="text-xs font-semibold text-white mt-1 truncate">{w.name}</div>
+                          <div className="text-xs font-semibold text-white mt-1 truncate">
+                            {w ? w.name : 'Unarmed / Empty Slot'}
+                          </div>
                           <div className="text-[11px] text-slate-400 font-mono-tabular mt-0.5">
-                            {w.natoCode} · {w.warheadKg}kg WH · {w.blastRadiusM}m blast
+                            {w ? `${w.natoCode} · ${w.warheadKg}kg WH · ${w.blastRadiusM}m blast` : 'No store mounted on hardpoint'}
                           </div>
-                          {compat.sandboxOverrideUsed && (
+                          {w && compat.sandboxOverrideUsed && (
                             <div className="text-[10px] font-mono-tabular text-cyan-300 mt-1">
-                              Sandbox Override Active
+                              Sandbox Override (Fictional)
+                            </div>
+                          )}
+                          {w && compat.gameplayCompatible && (
+                            <div
+                              className={`text-[10px] font-mono-tabular mt-1 ${
+                                compat.historicallyDocumented ? 'text-emerald-300' : 'text-amber-300'
+                              }`}
+                            >
+                              {compat.historicallyDocumented
+                                ? 'Historically Documented'
+                                : 'Gameplay Only (Unverified Docs)'}
                             </div>
                           )}
                         </button>
 
-                        {allowedModes.length > 0 && (
-                          <div className="px-3 pb-2.5 pt-1.5 border-t border-slate-800/70 flex items-center justify-between gap-1">
-                            <span className="text-[10px] font-mono-tabular text-slate-400">Fire Mode:</span>
-                            <div className="flex items-center gap-1">
+                        <div className="px-3 pb-2.5 pt-1.5 border-t border-slate-800/70 flex items-center justify-between gap-1.5">
+                          {allowedModes.length > 0 ? (
+                            <div className="flex items-center gap-1 flex-wrap">
                               {allowedModes.map((m) => (
                                 <button
                                   key={m}
@@ -651,8 +780,21 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                                 </button>
                               ))}
                             </div>
-                          </div>
-                        )}
+                          ) : (
+                            <span className="text-[10px] font-mono-tabular text-slate-500">
+                              {w ? 'Single release' : 'Unarmed'}
+                            </span>
+                          )}
+                          {w && (
+                            <button
+                              type="button"
+                              onClick={() => mountWeaponToPylon(null, idx)}
+                              className="px-1.5 py-0.5 rounded text-[10px] font-mono-tabular border border-slate-700 bg-slate-900 text-slate-300 hover:text-white hover:border-slate-500 cursor-pointer shrink-0"
+                            >
+                              Clear Slot
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}
@@ -830,9 +972,17 @@ export const HangarSandboxModal: React.FC<HangarSandboxModalProps> = ({
                           </div>
                         ) : compat.sandboxOverrideUsed ? (
                           <div className="mt-2 px-2 py-1 rounded bg-cyan-950/60 border border-cyan-500/40 text-[10px] font-mono-tabular text-cyan-200">
-                            Sandbox Override Allowed ({compat.reason})
+                            Sandbox Override (Fictional): {compat.reason}
                           </div>
-                        ) : null}
+                        ) : compat.historicallyDocumented ? (
+                          <div className="mt-2 px-2 py-1 rounded bg-emerald-950/60 border border-emerald-500/40 text-[10px] font-mono-tabular text-emerald-200">
+                            Historically Documented ({airframe.name})
+                          </div>
+                        ) : (
+                          <div className="mt-2 px-2 py-1 rounded bg-amber-950/50 border border-amber-500/35 text-[10px] font-mono-tabular text-amber-200">
+                            Gameplay Only (Unverified Docs) — no real-world airframe pairing claimed
+                          </div>
+                        )}
 
                         <div className="grid grid-cols-3 gap-1.5 mt-2.5 pt-2 border-t border-slate-800/80 text-[10px] font-mono-tabular text-slate-300">
                           <div>DMG: <strong className="text-white">{w.damage}</strong></div>

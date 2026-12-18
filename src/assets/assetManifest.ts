@@ -57,6 +57,24 @@ export const STAGE_A_PATHS = {
     hitConfirm: '/assets/audio/hit_confirm.wav',
     cyberAlert: '/assets/audio/cyber_alert.wav',
   },
+  extraAudio: {
+    jetAfterburnerLoop: '/assets/audio_fx/jet_afterburner_loop.wav',
+    hexRotorLoop: '/assets/audio_fx/hex_rotor_loop.wav',
+    sonicBoom: '/assets/audio_fx/sonic_boom.wav',
+    gearHydraulic: '/assets/audio_fx/gear_hydraulic.wav',
+    reconPing: '/assets/audio_fx/recon_ping.wav',
+    cyberFx: '/assets/audio_fx/cyber_fx.wav',
+  },
+  textures: {
+    aircraftPanelDiff: '/assets/textures/aircraft_pbr/panel_diff.png',
+    aircraftPanelNor: '/assets/textures/aircraft_pbr/panel_nor.png',
+    aircraftPanelRough: '/assets/textures/aircraft_pbr/panel_rough.png',
+    concreteHangarDiff: '/assets/textures/structures/concrete_hangar_diff.png',
+    concreteHangarNor: '/assets/textures/structures/concrete_hangar_nor.png',
+    cloudPuffy: '/assets/textures/vfx/cloud_puffy.png',
+    explosionPuff: '/assets/textures/vfx/explosion_puff.png',
+    afterburnerPlume: '/assets/textures/vfx/afterburner_plume.png',
+  },
 } as const;
 
 export const VISUAL_ASSET_MANIFEST: AssetManifestRecord[] = [

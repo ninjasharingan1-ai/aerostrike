@@ -4,8 +4,9 @@ import { FlightHud } from './components/FlightHud';
 import { HangarSandboxModal } from './components/HangarSandboxModal';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { OrdnanceInfographicsModal } from './components/OrdnanceInfographicsModal';
-import { PauseAndDebriefModal } from './components/PauseAndDebriefModal';
-import { SettingsModal } from './components/SettingsModal';
+import {PauseAndDebriefModal} from './components/PauseAndDebriefModal';
+import {ScenarioReplayModal} from './components/ScenarioReplayModal';
+import {SettingsModal} from './components/SettingsModal';
 import { TacticalGeoMapModal } from './components/TacticalGeoMapModal';
 import { ThreatWarningOverlay } from './components/ThreatWarningOverlay';
 import { TitleScreen } from './components/TitleScreen';
@@ -35,6 +36,7 @@ import {
   upgradePilotSkill,
 } from './sim/progression';
 import {
+  AirframeId,
   CameraMode,
   CyberPayloadId,
   DroneFlightState,
@@ -42,10 +44,13 @@ import {
   HudSnapshot,
   KillFeedEntry,
   LoadoutConfig,
+  MissionModeId,
   PilotProgression,
   PilotSkillId,
   RemotePilotState,
+  ReplayKeyframe,
   SandboxConfig,
+  ScenarioDefinition,
   TheaterId,
   WeaponId,
   WeatherId,
@@ -89,7 +94,7 @@ const INITIAL_HUD: HudSnapshot = {
   stalling: false,
   activeSlot: 0,
   activeFireMode: DEFAULT_LOADOUT.slotFireModes?.[0] ?? 'single',
-  slotAmmo: DEFAULT_LOADOUT.slots.map((id) => WEAPONS[id].ammoPerSlot) as [
+  slotAmmo: DEFAULT_LOADOUT.slots.map((id) => (id ? WEAPONS[id]?.ammoPerSlot ?? 0 : 0)) as [
     number,
     number,
     number,
@@ -161,6 +166,8 @@ export default function App() {
   const [theaterId, setTheaterId] = useState<TheaterId>('edwards');
   const [weatherId, setWeatherId] = useState<WeatherId>('clear');
   const [utcHours, setUtcHours] = useState<number>(1.3);
+  const [missionMode, setMissionMode] = useState<MissionModeId>('combined_ops');
+  const [activeScenario, setActiveScenario] = useState<ScenarioDefinition | null>(null);
   const [loadout, setLoadout] = useState<LoadoutConfig>(DEFAULT_LOADOUT);
   const [sandbox, setSandbox] = useState<SandboxConfig>(INITIAL_SANDBOX);
   const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
@@ -183,6 +190,9 @@ export default function App() {
   const [showMultiplayer, setShowMultiplayer] = useState(false);
   const [showCyberDeck, setShowCyberDeck] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showScenarioReplay, setShowScenarioReplay] = useState(false);
+  const [scenarioReplayTab, setScenarioReplayTab] = useState<'scenarios' | 'replay'>('scenarios');
+  const [replaySnapshot, setReplaySnapshot] = useState<ReplayKeyframe[]>([]);
   const [selfArenaId, setSelfArenaId] = useState<string | null>(null);
 
   // End-of-sortie summary
@@ -448,12 +458,14 @@ export default function App() {
     showWeatherSolar ||
     showMultiplayer ||
     showCyberDeck ||
-    showSettings;
+    showSettings ||
+    showScenarioReplay;
 
-  // Global keyboard shortcuts for HUD/Pause/Modals
+  // Global keyboard shortcuts for HUD/Pause/Modals (honoring custom keybinds)
   useEffect(() => {
+    const kb = settings.controls.keybinds;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.code === 'Escape') {
         if (anyModalOpen) {
           setShowHangar(false);
@@ -463,6 +475,7 @@ export default function App() {
           setShowMultiplayer(false);
           setShowCyberDeck(false);
           setShowSettings(false);
+          setShowScenarioReplay(false);
         } else if (phase === 'playing') {
           setPhase('paused');
         } else if (phase === 'paused') {
@@ -474,19 +487,19 @@ export default function App() {
         setMuted((m) => !m);
       } else if (e.code === 'KeyO') {
         setShowSettings((s) => !s);
-      } else if (e.code === 'KeyU' && phase === 'playing' && !anyModalOpen) {
+      } else if (e.code === kb.eoirMode && phase === 'playing' && !anyModalOpen) {
         setCameraMode((prev) =>
           prev === 'chase' ? 'eoir' : prev === 'eoir' ? 'flyby' : prev === 'flyby' ? 'orbit' : 'chase',
         );
       } else if (e.code === 'KeyH' && phase !== 'title') {
         setShowHangar((s) => !s);
-      } else if (e.code === 'KeyG' && phase !== 'title') {
+      } else if (e.code === 'KeyN' && phase !== 'title') {
         setShowGeoMap((s) => !s);
       } else if (e.code === 'KeyI' && phase !== 'title') {
         setShowInfographics((s) => !s);
       } else if (e.code === 'KeyV' && phase !== 'title') {
         setShowWeatherSolar((s) => !s);
-      } else if (e.code === 'KeyK' && phase !== 'title') {
+      } else if (e.code === kb.cyber && phase !== 'title') {
         setShowCyberDeck((s) => !s);
       } else if (e.code === 'KeyX' && phase === 'playing' && !anyModalOpen) {
         if (bridgeRef.current?.purgeCyberIntrusion()) {
@@ -496,7 +509,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [phase, anyModalOpen, pushKillFeed]);
+  }, [phase, anyModalOpen, pushKillFeed, settings.controls.keybinds]);
 
   const resetAarForSortie = useCallback(
     (tId: TheaterId, afId: LoadoutConfig['airframeId']) => {
@@ -553,11 +566,67 @@ export default function App() {
   const handleSelectTheater = useCallback(
     (id: TheaterId) => {
       setTheaterId(id);
+      setActiveScenario(null);
       setWeatherId(THEATERS[id].defaultWeather);
       resetAarForSortie(id, loadout.airframeId);
       bridgeRef.current?.resetSortie(id);
     },
     [loadout.airframeId, resetAarForSortie],
+  );
+
+  const openScenarioReplayModal = useCallback((preferredTab: 'scenarios' | 'replay' = 'scenarios') => {
+    setReplaySnapshot(bridgeRef.current?.getReplayKeyframes() ?? []);
+    setScenarioReplayTab(preferredTab);
+    setShowScenarioReplay(true);
+  }, []);
+
+  const handleSelectMissionMode = useCallback(
+    (mode: MissionModeId) => {
+      setMissionMode(mode);
+      setActiveScenario(null);
+      bridgeRef.current?.resetSortie(theaterId);
+    },
+    [theaterId],
+  );
+
+  const handleApplyScenario = useCallback(
+    (scenario: ScenarioDefinition, launchNow: boolean) => {
+      setActiveScenario(scenario);
+      setTheaterId(scenario.theaterId);
+      setWeatherId(scenario.weatherId);
+      setMissionMode(scenario.missionMode);
+      resetAarForSortie(scenario.theaterId, loadout.airframeId);
+      setShowScenarioReplay(false);
+      if (launchNow) {
+        setDebrief(null);
+        bridgeRef.current?.resetSortie(scenario.theaterId);
+        setPhase('playing');
+      } else {
+        bridgeRef.current?.resetSortie(scenario.theaterId);
+      }
+    },
+    [loadout.airframeId, resetAarForSortie],
+  );
+
+  const handleLaunchTrainingPreset = useCallback(
+    (preset: { airframeId: AirframeId; missionMode: MissionModeId; theaterId?: TheaterId }) => {
+      const nextTheater = preset.theaterId ?? theaterId;
+      const nextLoadout = normalizeLoadoutConfig(
+        { ...loadout, airframeId: preset.airframeId },
+        sandbox.enabled && sandbox.unlockAllInSandbox,
+      );
+      setLoadout(nextLoadout);
+      setTheaterId(nextTheater);
+      setWeatherId(THEATERS[nextTheater].defaultWeather);
+      setMissionMode(preset.missionMode);
+      setActiveScenario(null);
+      setShowHangar(false);
+      setDebrief(null);
+      resetAarForSortie(nextTheater, preset.airframeId);
+      bridgeRef.current?.resetSortie(nextTheater);
+      setPhase('playing');
+    },
+    [loadout, sandbox.enabled, sandbox.unlockAllInSandbox, theaterId, resetAarForSortie],
   );
 
   const handleUnlockItem = useCallback(
@@ -769,13 +838,15 @@ export default function App() {
   const effectiveSimPhase: GamePhase = anyModalOpen && phase === 'playing' ? 'paused' : phase;
 
   return (
-    <main className="relative w-full h-full overflow-hidden bg-[#080c10]">
+    <main dir={settings.gameplay.rtlUi ? 'rtl' : 'ltr'} className="relative w-full h-full overflow-hidden bg-[#080c10]">
       {/* Isolated 3D WebGL Flight & Ballistics Viewport */}
       <FlightViewport
         phase={effectiveSimPhase}
         theaterId={theaterId}
         weatherId={weatherId}
         utcHours={utcHours}
+        missionMode={missionMode}
+        scenario={activeScenario}
         loadout={loadout}
         sandbox={sandbox}
         settings={settings}
@@ -801,14 +872,18 @@ export default function App() {
           theaterId={theaterId}
           weatherId={weatherId}
           airframeId={loadout.airframeId}
+          missionMode={missionMode}
           pilotRank={progression.rank}
           pilotsOnline={remotePilots.length + 1}
+          rtlUi={settings.gameplay.rtlUi}
           onStartMission={handleStartMission}
           onOpenHangar={() => setShowHangar(true)}
           onOpenGeoMap={() => setShowGeoMap(true)}
           onOpenMultiplayer={() => setShowMultiplayer(true)}
           onOpenSettings={() => setShowSettings(true)}
+          onOpenScenarioReplay={() => openScenarioReplayModal('scenarios')}
           onSelectTheater={handleSelectTheater}
+          onSelectMissionMode={handleSelectMissionMode}
         />
       )}
 
@@ -866,6 +941,7 @@ export default function App() {
           onRequestPointerLock={() => bridgeRef.current?.requestPointerLock()}
           onCycleTarget={() => bridgeRef.current?.cycleTarget()}
           onMarkReconTarget={() => bridgeRef.current?.markReconTarget()}
+          onToggleGear={() => bridgeRef.current?.toggleGear()}
           reticleFrameRef={reticleFrameRef}
         />
       )}
@@ -880,6 +956,7 @@ export default function App() {
           onResume={() => setPhase('playing')}
           onRestart={handleStartMission}
           onOpenHangar={() => setShowHangar(true)}
+          onOpenReplay={() => openScenarioReplayModal('replay')}
           onReturnTitle={() => {
             setDebrief(null);
             setPhase('title');
@@ -894,6 +971,9 @@ export default function App() {
         progression={progression}
         skillBonuses={skillBonuses}
         sandbox={sandbox}
+        conditions={hud.conditions}
+        onRepairAll={() => bridgeRef.current?.repairAllComponents()}
+        onLaunchTrainingPreset={handleLaunchTrainingPreset}
         onChangeLoadout={setLoadout}
         onChangeSandbox={(next) => {
           setSandbox(next);
@@ -1015,6 +1095,19 @@ export default function App() {
         settings={settings}
         onChangeSettings={setSettings}
         onClose={() => setShowSettings(false)}
+      />
+
+      {/* Scenario Builder & Replay Review */}
+      <ScenarioReplayModal
+        open={showScenarioReplay}
+        initialTab={scenarioReplayTab}
+        theaterId={theaterId}
+        missionMode={missionMode}
+        activeScenario={activeScenario}
+        replayKeyframes={replaySnapshot}
+        onApplyScenario={handleApplyScenario}
+        onSelectMode={handleSelectMissionMode}
+        onClose={() => setShowScenarioReplay(false)}
       />
     </main>
   );

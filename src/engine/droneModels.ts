@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { STAGE_A_PATHS } from '../assets/assetManifest';
 import { WEAPONS } from '../sim/arsenalData';
-import { AirframeId, TheaterLandmark, WeaponCategory, WeaponId } from '../sim/types';
+import { AirframeId, TheaterLandmark, WeaponCategory, WeaponId, WeaponSlotId } from '../sim/types';
 import { sharedAssetPipeline } from './assetPipeline';
 
 export interface DroneMeshHandle {
@@ -10,6 +10,7 @@ export interface DroneMeshHandle {
   propellers: THREE.Object3D[];
   rotaryClusters?: THREE.Object3D[];
   exhaustGlows: THREE.Mesh[];
+  strobeLights?: THREE.Mesh[];
   aileronsPort?: THREE.Object3D[];
   aileronsStbd?: THREE.Object3D[];
   ruddervatorsPort?: THREE.Object3D[];
@@ -96,7 +97,7 @@ function getAirframeBaseColor(airframeId: AirframeId): number {
 function attachHardpointOrdnance(
   group: THREE.Group,
   pylonOffsets: [number, number, number][],
-  equippedSlots: WeaponId[] | undefined,
+  equippedSlots: WeaponSlotId[] | undefined,
   darkMetalMat: THREE.Material,
   accentMat: THREE.Material,
   rotaryClusters: THREE.Object3D[] = [],
@@ -113,17 +114,21 @@ function attachHardpointOrdnance(
   });
   const copperMat = new THREE.MeshStandardMaterial({ color: 0xd97706, roughness: 0.32, metalness: 0.78 });
 
-  const slots: WeaponId[] = equippedSlots ?? ['mam_l', 'pg7vl_drop', 'r73_archer', 'fire_storm_250'];
+  const slots: WeaponSlotId[] = equippedSlots ?? ['mam_l', 'pg7vl_drop', 'r73_archer', 'fire_storm_250'];
 
   for (let i = 0; i < pylonOffsets.length; i++) {
     const [px, py, pz] = pylonOffsets[i];
     const wId = slots[i % slots.length];
-    const spec = WEAPONS[wId];
+    const spec = wId ? WEAPONS[wId] : undefined;
 
-    // Pylon strut
+    // Pylon strut always stays attached even on unarmed hardpoints
     const pylon = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.22, 0.48), darkMetalMat);
     pylon.position.set(px, py + 0.1, pz);
     group.add(pylon);
+
+    if (!wId || !spec) {
+      continue;
+    }
 
     const storeY = py - 0.08;
     if (spec.category === 'drop_bomb') {
@@ -295,7 +300,7 @@ function attachHardpointOrdnance(
 export function buildDroneMesh(
   airframeId: AirframeId,
   accentHex = 0xf59e0b,
-  equippedSlots?: WeaponId[],
+  equippedSlots?: WeaponSlotId[],
 ): DroneMeshHandle {
   const outerGroup = new THREE.Group();
   const group = new THREE.Group();
@@ -306,6 +311,7 @@ export function buildDroneMesh(
   const propellers: THREE.Object3D[] = [];
   const rotaryClusters: THREE.Object3D[] = [];
   const exhaustGlows: THREE.Mesh[] = [];
+  const strobeLights: THREE.Mesh[] = [];
   const disposeToken = { disposed: false };
   const handle: DroneMeshHandle = {
     group: outerGroup,
@@ -313,6 +319,7 @@ export function buildDroneMesh(
     propellers,
     rotaryClusters,
     exhaustGlows,
+    strobeLights,
     aileronsPort: [],
     aileronsStbd: [],
     ruddervatorsPort: [],
@@ -326,13 +333,29 @@ export function buildDroneMesh(
   const hullMat = new THREE.MeshStandardMaterial({
     color: getAirframeBaseColor(airframeId),
     map: getPanelTexture(),
-    roughness: airframeId === 'xq58a' ? 0.72 : 0.54,
-    metalness: 0.26,
+    roughness: airframeId === 'xq58a' ? 0.68 : 0.54,
+    metalness: 0.32,
   });
+
+  // Upgrade hull asynchronously with 512px Python-generated riveted aerospace PBR maps
+  Promise.all([
+    sharedAssetPipeline.loadTexture(STAGE_A_PATHS.textures.aircraftPanelDiff, { srgb: true, repeatX: 2, repeatY: 2 }),
+    sharedAssetPipeline.loadTexture(STAGE_A_PATHS.textures.aircraftPanelNor, { srgb: false, repeatX: 2, repeatY: 2 }),
+    sharedAssetPipeline.loadTexture(STAGE_A_PATHS.textures.aircraftPanelRough, { srgb: false, repeatX: 2, repeatY: 2 }),
+  ])
+    .then(([pDiff, pNor, pRough]) => {
+      if (disposeToken.disposed) return;
+      hullMat.map = pDiff;
+      hullMat.normalMap = pNor;
+      hullMat.normalScale.set(0.88, 0.88);
+      hullMat.roughnessMap = pRough;
+      hullMat.needsUpdate = true;
+    })
+    .catch(() => {});
 
   const darkMetalMat = new THREE.MeshStandardMaterial({
     color: 0x1a2029,
-    roughness: 0.25,
+    roughness: 0.24,
     metalness: 0.88,
   });
 
@@ -342,7 +365,7 @@ export function buildDroneMesh(
     metalness: 0.1,
     clearcoat: 1.0,
     emissive: 0x062d42,
-    emissiveIntensity: 0.75,
+    emissiveIntensity: 0.85,
   });
 
   const accentMat = new THREE.MeshStandardMaterial({
@@ -354,7 +377,75 @@ export function buildDroneMesh(
   });
 
   const glowMat = new THREE.MeshBasicMaterial({
-    color: 0x38bdf8,
+    color: 0x7dd3fc,
+    toneMapped: false,
+  });
+
+  const attachNavBeacons = (wingHalfSpan: number, wingY: number, wingZ: number, tailPos: [number, number, number]) => {
+    const portNav = new THREE.Mesh(
+      new THREE.SphereGeometry(0.065, 6, 6),
+      new THREE.MeshBasicMaterial({ color: 0xff3b3b, toneMapped: false }),
+    );
+    portNav.position.set(-wingHalfSpan, wingY, wingZ);
+    group.add(portNav);
+
+    const stbdNav = new THREE.Mesh(
+      new THREE.SphereGeometry(0.065, 6, 6),
+      new THREE.MeshBasicMaterial({ color: 0x22ff7a, toneMapped: false }),
+    );
+    stbdNav.position.set(wingHalfSpan, wingY, wingZ);
+    group.add(stbdNav);
+
+    const dorsalStrobe = new THREE.Mesh(
+      new THREE.SphereGeometry(0.075, 6, 6),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, toneMapped: false }),
+    );
+    dorsalStrobe.position.set(tailPos[0], tailPos[1], tailPos[2]);
+    group.add(dorsalStrobe);
+    strobeLights.push(dorsalStrobe);
+  };
+
+  const attachAfterburnerPlume = (x: number, y: number, z: number, radius: number, length: number) => {
+    const coreDisc = new THREE.Mesh(new THREE.CircleGeometry(radius, 12), glowMat);
+    coreDisc.position.set(x, y, z);
+    group.add(coreDisc);
+
+    const coneGeo = new THREE.CylinderGeometry(radius * 0.92, radius * 0.16, length, 14, 1, true);
+    coneGeo.rotateX(Math.PI / 2);
+    coneGeo.translate(0, 0, length * 0.5);
+    const plumeMat = new THREE.MeshBasicMaterial({
+      color: 0x93c5fd,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const plumeMesh = new THREE.Mesh(coneGeo, plumeMat);
+    plumeMesh.position.set(x, y, z);
+    group.add(plumeMesh);
+    exhaustGlows.push(plumeMesh);
+
+    sharedAssetPipeline
+      .loadTexture(STAGE_A_PATHS.textures.afterburnerPlume, { srgb: true, repeatX: 1, repeatY: 1 })
+      .then((abTex) => {
+        if (disposeToken.disposed) return;
+        abTex.wrapS = THREE.ClampToEdgeWrapping;
+        abTex.wrapT = THREE.ClampToEdgeWrapping;
+        plumeMat.map = abTex;
+        plumeMat.color.setHex(0xffffff);
+        plumeMat.needsUpdate = true;
+      })
+      .catch(() => {});
+  };
+
+  const propBlurMat = new THREE.MeshBasicMaterial({
+    color: 0xcbd5e1,
+    transparent: true,
+    opacity: 0.14,
+    side: THREE.DoubleSide,
+    depthWrite: false,
   });
 
   const buildProp = (x: number, y: number, z: number, bladeLen: number, blades = 2) => {
@@ -369,6 +460,8 @@ export function buildDroneMesh(
       blade.position.set(Math.sin(blade.rotation.z) * (bladeLen * 0.32), Math.cos(blade.rotation.z) * (bladeLen * 0.32), 0);
       propHub.add(blade);
     }
+    const blurDisc = new THREE.Mesh(new THREE.CircleGeometry(bladeLen * 0.64, 20), propBlurMat);
+    propHub.add(blurDisc);
     group.add(propHub);
     propellers.push(propHub);
   };
@@ -842,10 +935,8 @@ export function buildDroneMesh(
     nozzle.position.set(0, 0.05, 3.05);
     group.add(nozzle);
 
-    const glow = new THREE.Mesh(new THREE.CircleGeometry(0.19, 12), glowMat);
-    glow.position.set(0, 0.05, 3.31);
-    group.add(glow);
-    exhaustGlows.push(glow);
+    attachAfterburnerPlume(0, 0.05, 3.31, 0.2, 2.55);
+    attachNavBeacons(4.2, 0.06, 1.55, [0, 0.46, 0.45]);
   } else if (airframeId === 'akinci') {
     const fuse = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.26, 6.8, 16), hullMat);
     fuse.rotation.x = Math.PI / 2;
@@ -943,10 +1034,16 @@ export function buildDroneMesh(
     ramjetPod.position.set(0, 0.32, 1.15);
     group.add(ramjetPod);
 
-    const glow = new THREE.Mesh(new THREE.CircleGeometry(0.18, 12), glowMat);
-    glow.position.set(0, 0.32, 2.11);
-    group.add(glow);
-    exhaustGlows.push(glow);
+    attachAfterburnerPlume(0, 0.32, 2.11, 0.19, 2.25);
+    attachNavBeacons(2.85, 0.04, 1.7, [0, 0.56, 0.85]);
+  }
+
+  if (airframeId === 'bayraktar_tb2' || airframeId === 'mohajer_6') {
+    attachNavBeacons(airframeId === 'mohajer_6' ? 4.45 : 4.95, 0.16, 0.1, [0, 0.36, -0.35]);
+  } else if (airframeId === 'mq9x' || airframeId === 'hermes_900' || airframeId === 'orion_ru' || airframeId === 'mojave_ucav') {
+    attachNavBeacons(airframeId === 'orion_ru' ? 5.35 : 5.65, 0.12, 0.18, [0, 0.42, -0.4]);
+  } else if (airframeId === 'akinci') {
+    attachNavBeacons(5.7, 0.34, 0.35, [0, 1.38, 2.85]);
   }
 
   outerGroup.traverse((child) => {
@@ -1032,55 +1129,73 @@ export function buildOrdnanceMesh(category: WeaponCategory, weaponId?: WeaponId)
     roughness: 0.25,
     metalness: 0.85,
   });
-  const flameMat = new THREE.MeshBasicMaterial({ color: 0xfb923c });
+  const flameMat = new THREE.MeshBasicMaterial({
+    color: 0xfb923c,
+    transparent: true,
+    opacity: 0.9,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  const flameCoreMat = new THREE.MeshBasicMaterial({
+    color: 0xfffbeb,
+    toneMapped: false,
+  });
 
   if (category === 'cannon') {
     let outerHex = 0xf97316;
     let coreHex = 0xfffbeb;
-    let outerRTop = 0.16;
-    let outerRBot = 0.12;
-    let coreRad = 0.075;
-    let tracerLen = 10.2;
+    let outerRTop = 0.21;
+    let outerRBot = 0.16;
+    let coreRad = 0.095;
+    let tracerLen = 13.5;
 
     if (weaponId === 'songar_556') {
       outerHex = 0xfbbf24;
       coreHex = 0xfffbeb;
-      outerRTop = 0.11;
-      outerRBot = 0.085;
-      coreRad = 0.05;
-      tracerLen = 8.8;
+      outerRTop = 0.15;
+      outerRBot = 0.11;
+      coreRad = 0.07;
+      tracerLen = 11.2;
     } else if (weaponId === 'dap6_minigun_pod') {
       outerHex = 0xf59e0b;
       coreHex = 0xfef9c3;
-      outerRTop = 0.15;
-      outerRBot = 0.11;
-      coreRad = 0.075;
-      tracerLen = 11.6;
+      outerRTop = 0.19;
+      outerRBot = 0.14;
+      coreRad = 0.09;
+      tracerLen = 14.0;
     } else if (weaponId === 'fire_storm_250') {
       outerHex = 0xf97316;
       coreHex = 0xfee2e2;
-      outerRTop = 0.14;
-      outerRBot = 0.1;
-      coreRad = 0.068;
-      tracerLen = 10.6;
+      outerRTop = 0.18;
+      outerRBot = 0.13;
+      coreRad = 0.085;
+      tracerLen = 13.2;
     } else if (weaponId === 'm61_vulcan') {
       outerHex = 0xea580c;
       coreHex = 0xfff7ed;
-      outerRTop = 0.23;
-      outerRBot = 0.18;
-      coreRad = 0.11;
-      tracerLen = 13.0;
+      outerRTop = 0.28;
+      outerRBot = 0.22;
+      coreRad = 0.13;
+      tracerLen = 16.0;
     }
 
     const tracer = new THREE.Mesh(
       new THREE.CylinderGeometry(outerRTop, outerRBot, tracerLen, 6),
-      new THREE.MeshBasicMaterial({ color: outerHex, transparent: true, opacity: 0.88 }),
+      new THREE.MeshBasicMaterial({
+        color: outerHex,
+        transparent: true,
+        opacity: 0.85,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      }),
     );
     tracer.rotation.x = Math.PI / 2;
     g.add(tracer);
     const core = new THREE.Mesh(
-      new THREE.CylinderGeometry(coreRad, coreRad, tracerLen + 0.9, 6),
-      new THREE.MeshBasicMaterial({ color: coreHex }),
+      new THREE.CylinderGeometry(coreRad, coreRad, tracerLen + 1.1, 6),
+      new THREE.MeshBasicMaterial({ color: coreHex, toneMapped: false }),
     );
     core.rotation.x = Math.PI / 2;
     g.add(core);
@@ -1120,9 +1235,12 @@ export function buildOrdnanceMesh(category: WeaponCategory, weaponId?: WeaponId)
   }
 
   if (category !== 'glide_bomb') {
-    const plume = new THREE.Mesh(new THREE.ConeGeometry(rad * 1.25, 1.65, 8), flameMat);
+    const nozzleGlow = new THREE.Mesh(new THREE.SphereGeometry(rad * 1.05, 8, 8), flameCoreMat);
+    nozzleGlow.position.z = len * 0.52;
+    g.add(nozzleGlow);
+    const plume = new THREE.Mesh(new THREE.ConeGeometry(rad * 1.65, 2.55, 10), flameMat);
     plume.rotation.x = Math.PI / 2;
-    plume.position.z = len * 0.68;
+    plume.position.z = len * 0.78;
     plume.name = 'plume';
     g.add(plume);
   }
@@ -1135,15 +1253,23 @@ export function buildOrdnanceMesh(category: WeaponCategory, weaponId?: WeaponId)
  */
 export function buildTargetStructure(landmark: Omit<TheaterLandmark, 'hp'>): THREE.Group {
   const g = new THREE.Group();
-  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.85, metalness: 0.08 });
+  const concreteMat = new THREE.MeshStandardMaterial({ color: 0x7b8594, roughness: 0.85, metalness: 0.08 });
+  sharedAssetPipeline
+    .loadTexture(STAGE_A_PATHS.textures.concreteHangarDiff, { srgb: true, repeatX: 2, repeatY: 2 })
+    .then((diff) => {
+      concreteMat.map = diff;
+      concreteMat.color.setHex(0x9ca3af);
+      concreteMat.needsUpdate = true;
+    })
+    .catch(() => {});
   const sandbagMat = new THREE.MeshStandardMaterial({ color: 0x7c7058, roughness: 0.92, metalness: 0.02 });
   const steelMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.32, metalness: 0.82 });
   const hazardMat = new THREE.MeshStandardMaterial({
     color: landmark.type === 'sam' || landmark.type === 'radar' ? 0xef4444 : 0xf59e0b,
-    roughness: 0.4,
+    roughness: 0.35,
     metalness: 0.35,
-    emissive: 0x7f1d1d,
-    emissiveIntensity: 0.5,
+    emissive: landmark.type === 'sam' || landmark.type === 'radar' ? 0xdc2626 : 0xd97706,
+    emissiveIntensity: 1.6,
   });
 
   // Fortified defensive blast berm perimeter for SAM/radar/bunker/depot targets
@@ -1320,6 +1446,14 @@ export function buildTargetStructure(landmark: Omit<TheaterLandmark, 'hp'>): THR
       const beacon = new THREE.Mesh(beaconGeo, hazardMat);
       beacon.position.set(0, 5.6, 0.2);
       vic.add(beacon);
+
+      const vicShadow = new THREE.Mesh(
+        new THREE.CircleGeometry(7.2, 12),
+        new THREE.MeshBasicMaterial({ color: 0x090b0f, transparent: true, opacity: 0.35, depthWrite: false }),
+      );
+      vicShadow.rotation.x = -Math.PI / 2;
+      vicShadow.position.y = 0.04;
+      vic.add(vicShadow);
 
       g.add(vic);
     }

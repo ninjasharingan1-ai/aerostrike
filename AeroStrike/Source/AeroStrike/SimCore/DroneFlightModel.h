@@ -15,7 +15,8 @@ enum class EFlightModelFamily {
 
 enum class EFlightPreset {
     Arcade,
-    Realistic
+    Realistic,
+    Simulator
 };
 
 struct AirframeFlightSpec {
@@ -76,6 +77,10 @@ struct FlightEnvironmentContext {
     double elapsedTimeSec = 0.0;
     double timeScale = 1.0;
     bool kamikazeArmed = false;
+    bool gearDeployed = false;
+    double propulsionHealth = 1.0;
+    double wingHealth = 1.0;
+    double controlHealth = 1.0;
     // Non-negotiable invariant: fuel/battery depletion stays disabled during normal gameplay.
     bool disableFuelDepletion = true;
 };
@@ -93,10 +98,11 @@ inline DroneFlightState stepDroneFlight(
 ) {
     DroneFlightState s = prev;
     const bool isArcade = env.preset == EFlightPreset::Arcade;
+    const bool isSimulator = env.preset == EFlightPreset::Simulator;
     const double simDt = std::clamp(dt, 0.001, 0.05) * std::max(0.05, env.timeScale);
 
     const double maxThrottle = isArcade ? 1.10 : 1.05;
-    const double minThrottle = (spec.family == EFlightModelFamily::Multirotor) ? 0.15 : 0.05;
+    const double minThrottle = (spec.family == EFlightModelFamily::Multirotor) ? 0.12 : 0.05;
     s.throttle = std::clamp(s.throttle + input.throttleDelta * 0.78 * simDt, minThrottle, maxThrottle);
 
     // Non-negotiable Fuel Rule: keep fuel/battery full when disableFuelDepletion is true
@@ -119,16 +125,17 @@ inline DroneFlightState stepDroneFlight(
     const double relSpeed = std::max(0.5, std::sqrt(vRelX * vRelX + vRelY * vRelY + vRelZ * vRelZ));
 
     // Rotational damping & class-specific authority
-    const double turbScale = isArcade ? 0.50 : 1.0;
+    const double turbScale = isArcade ? 0.50 : isSimulator ? 1.35 : 1.0;
     const double turbPitch = env.turbulenceIntensity * 0.08 * turbScale * std::sin(env.elapsedTimeSec * 5.7);
     const double turbRoll = env.turbulenceIntensity * 0.12 * turbScale * std::cos(env.elapsedTimeSec * 4.9);
 
     if (spec.family == EFlightModelFamily::Multirotor) {
         // Multirotor UAV: instant electric torque, hover stability, tilt-for-thrust, damped yaw
-        const double maxTiltRad = isArcade ? 0.58 : 0.72;
-        const double targetRollRate = input.rollInput * spec.maxRollRateRad * (isArcade ? 1.15 : 1.0);
-        const double targetPitchRate = input.pitchInput * spec.maxPitchRateRad * (isArcade ? 1.15 : 1.0);
-        const double targetYawRate = input.yawInput * spec.maxYawRateRad * (isArcade ? 1.2 : 1.0);
+        const double maxTiltRad = isArcade ? 0.58 : isSimulator ? 0.78 : 0.72;
+        const double rotScale = (isArcade ? 1.15 : isSimulator ? 0.92 : 1.0) * env.controlHealth;
+        const double targetRollRate = input.rollInput * spec.maxRollRateRad * rotScale;
+        const double targetPitchRate = input.pitchInput * spec.maxPitchRateRad * rotScale;
+        const double targetYawRate = input.yawInput * spec.maxYawRateRad * rotScale * 1.15;
 
         s.rollRateRad += (targetRollRate - s.rollRateRad) * std::min(1.0, 10.0 * simDt);
         s.pitchRateRad += (targetPitchRate - s.pitchRateRad) * std::min(1.0, 10.0 * simDt);
@@ -175,7 +182,7 @@ inline DroneFlightState stepDroneFlight(
             (spec.family == EFlightModelFamily::LoiteringAircraft) ? (env.kamikazeArmed ? 1.28 : 0.88) : 1.0;
 
         const double authority = std::clamp(relSpeed / stallSpeedFloor, authorityBase, 1.0) *
-                                 (isArcade ? 1.24 : 1.0) * familyAgilityBias;
+                                 (isArcade ? 1.24 : isSimulator ? 0.92 : 1.0) * familyAgilityBias * env.controlHealth;
 
         const double targetRollRate = input.rollInput * spec.maxRollRateRad * authority;
         const double targetPitchRate = input.pitchInput * spec.maxPitchRateRad * authority;
@@ -247,8 +254,8 @@ inline DroneFlightState stepDroneFlight(
         const double cd = (spec.cd0 * (isArcade ? 0.82 : 1.0)) + cdInduced + waveDrag;
 
         const double qDyn = 0.5 * env.airDensityKgM3 * relSpeed * relSpeed;
-        double liftN = qDyn * spec.wingAreaM2 * cl;
-        const double dragN = qDyn * spec.wingAreaM2 * cd;
+        double liftN = qDyn * (spec.wingAreaM2 * env.wingHealth) * cl;
+        const double dragN = qDyn * (spec.wingAreaM2 * env.wingHealth) * (cd + (env.gearDeployed ? 0.022 : 0.0));
 
         // Ground effect cushion within 1 wingspan of surface
         const double wingSpanEst = std::sqrt(spec.wingAreaM2 * spec.aspectRatio);
@@ -264,7 +271,7 @@ inline DroneFlightState stepDroneFlight(
         const double wepMult = (s.throttle > 1.0) ? (1.0 + (s.throttle - 1.0) * 2.8) : 1.0;
         const bool hasFuel = env.disableFuelDepletion ? true : (s.fuelKg > 0.5);
         const double thrustN = hasFuel
-            ? spec.maxThrustN * kamikazeBoost * std::min(1.0, s.throttle) * wepMult * machFactor * (isArcade ? 1.12 : 1.0)
+            ? spec.maxThrustN * env.propulsionHealth * kamikazeBoost * std::min(1.0, s.throttle) * wepMult * machFactor * (isArcade ? 1.12 : 1.0)
             : 0.0;
 
         const double fx = thrustN * fwdX + liftN * wingUpX - dragN * dirX;

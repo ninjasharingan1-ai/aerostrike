@@ -29,7 +29,7 @@ export const OrdnanceInfographicsModal: React.FC<OrdnanceInfographicsModalProps>
                 Military Ordnance Data &amp; Ballistic Infographs
               </h2>
               <p className="text-xs text-slate-400">
-                Real-world drone payloads from Ukraine, Israel, Iran, Russia, Syria &amp; NATO combat theaters
+                Ordnance ballistic specifications &amp; tactical abstractions (per-airframe real-world documentation is flagged separately in Hangar)
               </p>
             </div>
           </div>
